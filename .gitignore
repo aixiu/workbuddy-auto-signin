@@ -4,4 +4,5 @@ __pycache__/
 signin.log
 accounts/
 *.info
+plaintext-auth.json
 .DS_Store

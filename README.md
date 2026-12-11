@@ -15,21 +15,32 @@ GitHub Actions 云端定时领取 **WorkBuddy** 每日签到积分与成长中�
 
 - 自己的 WorkBuddy 账号，且桌面端登录过至少一次（凭据文件才会生成）
 - 一个 GitHub 账号（免费版够用）
-- **凭据必须是明文 token**：`accessToken` 是普通字符串，不是 `{"$wbEncrypted":1,...}` 信封。加密信封依赖本机客户端运行时解密，GitHub Actions 里解不开。
+- **Secret 必须是明文凭据**：桌面端 `workbuddy-desktop.info` 里的 `accessToken` 现在是 `{"$wbEncrypted":1,...}` 信封，GitHub Actions 没有客户端运行时解不开；需先按第 1 步在本机导出明文。
 
 ## 部署
 
-### 1. 导出凭据
+### 1. 导出凭据（关键：必须解成明文）
 
-桌面端保持登录，找到凭据文件并**全选复制整段 JSON**：
+桌面端凭据文件里的 `accessToken` 现在是**加密信封**（`{"$wbEncrypted":1,...}`）。GitHub Actions 上没有 WorkBuddy 客户端，直接复制这段 JSON 会报 `AUTH_ERROR / RUNTIME_NOT_FOUND`。
+
+在**已登录 WorkBuddy 的本机**运行导出工具（纯标准库，任意 Python 3 均可）：
+
+```bash
+python tools/export_plaintext.py
+# 或按本项目约定：.venv/Scripts/python.exe tools/export_plaintext.py
+```
+
+自动探测凭据文件，解密后写出 `plaintext-auth.json`（已 gitignore）。**全选复制该文件的完整内容**，存进第 3 步的 Secret。用完删除该文件。
+
+工具自动探测的路径（一般不用手填）：
 
 | 系统 | 路径 |
 |---|---|
 | Windows | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
 | macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
-| Linux | `~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
+| Linux | `~/.local/share/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
 
-> 该文件等同账号密码。不要发聊天、不要提交 git，只放进 GitHub Secret。
+> 原始凭据文件和导出的明文文件都等同账号密码。不要发聊天、不要提交 git，只放进 GitHub Secret。
 
 ### 2. 上传到 GitHub
 
@@ -52,7 +63,7 @@ git push -u origin main
 
 | Name | 内容 | 必填 |
 |---|---|---|
-| `WORKBUDDY_AUTH_JSON` | 第 1 步复制的完整 JSON | 是 |
+| `WORKBUDDY_AUTH_JSON` | 第 1 步导出的明文 JSON（`accessToken` 是字符串） | 是 |
 | `WORKBUDDY_SERVERCHAN_SENDKEY` | Server酱 SendKey（如 `SCT...` 或 `sctp...t...`） | 否，不配则无推送 |
 
 多账号填 `{"标签1": <完整JSON>, "标签2": <完整JSON>}`，工作流会逐个串行跑。
@@ -84,14 +95,14 @@ curl -L -o signin.py https://raw.githubusercontent.com/88lin/workbuddy-auto-sign
 .venv/Scripts/python.exe -m unittest discover -s tests -v
 ```
 
-云端唯一硬约束仍是凭据必须是明文 token——这是 Secret 的内容要求，与脚本版本无关。
+云端唯一硬约束仍是 Secret 里的凭据必须是明文 token（`accessToken` 为字符串）——这是 Secret 的内容要求，与脚本版本无关。桌面端导出的是加密信封，需重跑第 1 步的导出工具。
 
 ## 排错
 
 | 现象 | 处理 |
 |---|---|
 | `NO_AUTH / WORKBUDDY_AUTH_JSON 为空` | Secret 没配或名字拼错 |
-| `AUTH_ERROR / UNSUPPORTED_ENVELOPE` | 凭据是加密信封，云端用不了；只能用明文凭据或改本地方案 |
+| `AUTH_ERROR / RUNTIME_NOT_FOUND` | Secret 里是加密信封（桌面端导出的原始 JSON）。在本机跑 `python tools/export_plaintext.py`，把明文输出存入 Secret |
 | `NO_SESSION / HTTP 401` | token 过期；重新登录桌面端，更新 Secret |
 | `HTTP 403` | 权限/业务拒绝，查运行日志的 `AUTH_REJECTED` 详情 |
 | Actions 没有运行记录 | 仓库 Actions 被禁用，去 Actions 页启用一次 |
