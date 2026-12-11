@@ -197,6 +197,14 @@ class TestActionsCompatibility(unittest.TestCase):
         self.assertIn("python signin.py silent", wf)
         self.assertIn("WORKBUDDY_SERVERCHAN_SENDKEY", wf)
 
+    def test_workflow_actions_use_node24(self):
+        """GitHub 已弃用 node20；两个 action 必须锁到 node24 版本，避免强制升级告警。"""
+        wf = (ROOT / ".github" / "workflows" / "daily-signin.yml").read_text(encoding="utf-8")
+        self.assertIn("actions/checkout@v7.0.1", wf)
+        self.assertIn("actions/setup-python@v7.1.0", wf)
+        self.assertNotIn("actions/checkout@v4", wf)
+        self.assertNotIn("actions/setup-python@v5", wf)
+
 
 if __name__ == "__main__":
     unittest.main()
