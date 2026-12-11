@@ -1,0 +1,89 @@
+# WorkBuddy 自动签到（GitHub Actions 升级版）
+
+云端定时签到 + 成长中心全套奖励。电脑关机也照跑。
+
+- 签到脚本：[88lin/workbuddy-auto-signin](https://github.com/88lin/workbuddy-auto-signin) 最新版（2026-12-08）
+- 云端工作流：[zqw666/workbuddy-auto-signin](https://github.com/zqw666/workbuddy-auto-signin) 的 `daily-signin.yml`
+
+相比 zqw666 原版，脚本升级后新增：断登补签、轮询补签（一天多次机会）、429 并发回查、新活动/礼包/等级任务自动领取、网络退避重试、Server酱通知（可选）。
+
+## 前置条件
+
+- 自己的 WorkBuddy 账号，且桌面端登录过至少一次（凭据文件才会生成）
+- 一个 GitHub 账号（免费版够用）
+- **凭据必须是明文 token**：`accessToken` 是普通字符串，不是 `{"$wbEncrypted":1,...}` 信封。加密信封依赖本机客户端运行时解密，GitHub Actions 里解不开。
+
+## 部署
+
+### 1. 导出凭据
+
+桌面端保持登录，找到凭据文件并**全选复制整段 JSON**：
+
+| 系统 | 路径 |
+|---|---|
+| Windows | `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info` |
+| macOS | `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
+| Linux | `~/.config/CodeBuddyExtension/Data/Public/auth/workbuddy-desktop.info` |
+
+> 该文件等同账号密码。不要发聊天、不要提交 git，只放进 GitHub Secret。
+
+### 2. 上传到 GitHub
+
+在本目录执行（把 `<你的用户名>` 换成自己的）：
+
+```bash
+git init
+git add .
+git commit -m "feat: WorkBuddy 自动签到（Actions 升级版）"
+gh repo create wb-signin --private --source=. --push
+```
+
+没有 `gh` 就网页操作：GitHub → New repository → 名字如 `wb-signin` → 选 **Private** → 把本目录文件传上去。
+
+### 3. 配置 Secret
+
+仓库 → Settings → Secrets and variables → Actions → New repository secret：
+
+- Name: `WORKBUDDY_AUTH_JSON`
+- Secret: 粘贴第 1 步复制的完整 JSON
+
+多账号填 `{"标签1": <完整JSON>, "标签2": <完整JSON>}`，工作流会逐个串行跑。
+
+### 4. 验证
+
+仓库 → Actions → 左侧选 **WorkBuddy 每日签到** → Run workflow。
+
+日志出现 `ALREADY` 或 `CLAIMED` 即成功。失败时会自动开 issue 告警，修好后下次成功自动关闭。
+
+## 定时任务
+
+| 北京时间 | 动作 |
+|---|---|
+| 00:05 | 签到 + 成长中心 |
+| 08:00 | 再跑一次，补上错过的那轮 |
+
+## 更新签到脚本
+
+只同步 `signin.py`，不要覆盖 `.github/workflows/daily-signin.yml`：
+
+```bash
+curl -L -o signin.py https://raw.githubusercontent.com/88lin/workbuddy-auto-signin/main/signin.py
+git add signin.py && git commit -m "chore: sync signin.py from upstream" && git push
+```
+
+## 排错
+
+| 现象 | 处理 |
+|---|---|
+| `NO_AUTH / WORKBUDDY_AUTH_JSON 为空` | Secret 没配或名字拼错 |
+| `AUTH_ERROR / UNSUPPORTED_ENVELOPE` | 凭据是加密信封，云端用不了；只能用明文凭据或改本地方案 |
+| `NO_SESSION / HTTP 401` | token 过期；重新登录桌面端，更新 Secret |
+| `HTTP 403` | 权限/业务拒绝，查运行日志的 `AUTH_REJECTED` 详情 |
+| Actions 没有运行记录 | 仓库 Actions 被禁用，去 Actions 页启用一次 |
+| `NETWORK` | 网络抖动，下次运行自动重试 |
+
+> 建议仓库设为 **Private**：Public 仓库的 Actions 日志和告警 issue 所有人可见，里面带账号昵称。
+
+## 许可
+
+MIT。签到脚本版权归 88lin，云端工作流来自 zqw666。本工具为非官方项目，使用风险自负。
