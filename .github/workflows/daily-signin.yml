@@ -159,6 +159,9 @@ jobs:
       # 最小化敏感值暴露面。逐账号串行跑，每个账号各自一份日志，最后合并成
       # signin.log —— 告警步骤不用改就能读到全部失败详情。
       - name: 执行签到（逐账号）
+        env:
+          # 可选：配了就推送 Server酱通知，没配则脚本静默跳过
+          WORKBUDDY_SERVERCHAN_SENDKEY: ${{ secrets.WORKBUDDY_SERVERCHAN_SENDKEY }}
         run: |
           if [ "${{ inputs.force_fail }}" = "true" ]; then
             echo "::error::force_fail=true：跳过签到直接失败，用于验证「失败开 issue」链路。"
