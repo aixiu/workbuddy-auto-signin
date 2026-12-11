@@ -21,10 +21,10 @@ jobs:
       issues: write
     steps:
       - name: 检出代码
-        uses: actions/checkout@v7   # node24 运行时；v4 是 node20，已被 GitHub 标记弃用
+        uses: actions/checkout@v7
 
       - name: 设置 Python
-        uses: actions/setup-python@v7   # node24 运行时；v5 是 node20
+        uses: actions/setup-python@v7 
         with:
           python-version: "3.12"
 

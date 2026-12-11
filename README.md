@@ -1,6 +1,8 @@
-# WorkBuddy 自动签到（GitHub Actions 升级版）
+# WorkBuddy 自动签到（GitHub Actions 版）
 
-云端定时签到 + 成长中心全套奖励。电脑关机也照跑。
+GitHub Actions 云端定时领取 **WorkBuddy** 每日签到积分与成长中心全部奖励：Buddy 旅行礼物、派 Buddy、开盲盒、领任务、连登兑换、断登补签全覆盖。无需安装依赖，不消耗 Token，电脑关机也照跑。
+
+> 只覆盖 WorkBuddy。原仓库的 **Qoder CN**（独立 `qoder_signin.py`）与 **本机 Windows/macOS 定时任务安装脚本**不在本项目内——前者需另加脚本和凭据，后者由 GitHub Actions 定时取代。
 
 - 签到脚本：[88lin/workbuddy-auto-signin](https://github.com/88lin/workbuddy-auto-signin) 最新版**完整原版**（159KB，未删减）
 - 云端工作流：[zqw666/workbuddy-auto-signin](https://github.com/zqw666/workbuddy-auto-signin) 的 `daily-signin.yml`（少量适配）
