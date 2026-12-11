@@ -33,16 +33,18 @@ GitHub Actions 云端定时领取 **WorkBuddy** 每日签到积分与成长中�
 
 ### 2. 上传到 GitHub
 
-在本目录执行（把 `<你的用户名>` 换成自己的）：
+先在网页建空仓库：<https://github.com/new> → 名字 `workbuddy-auto-signin` → 选 **Private** → **不要**勾选初始化 README / .gitignore / License（否则本地推送会冲突）。
+
+然后在本地项目目录执行（把 `<你的用户名>` 换成自己的）：
 
 ```bash
-git init
-git add .
-git commit -m "feat: WorkBuddy 自动签到（Actions 升级版）"
-gh repo create wb-signin --private --source=. --push
+git remote add origin https://github.com/<你的用户名>/workbuddy-auto-signin.git
+git push -u origin main
 ```
 
-没有 `gh` 就网页操作：GitHub → New repository → 名字如 `wb-signin` → 选 **Private** → 把本目录文件传上去。
+本地目录已经是 git 仓库且已有提交历史，无需 `git init`。推送时若要求认证，用 Personal Access Token（GitHub → Settings → Developer settings → Personal access tokens → Tokens (classic) → 勾 `repo`）：用户名填 GitHub 账号，密码填 token。
+
+> 不建议用 Import / Fork 从 zqw666 导入：那会把旧的 42KB `signin.py` 和旧 workflow 原样搬过来，正是本项目要替换的；Fork 还会强制 public 且默认关闭 Actions。
 
 ### 3. 配置 Secret
 
