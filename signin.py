@@ -1,77 +1,36 @@
-"""WorkBuddy 每日签到自动领取脚本。
+"""WorkBuddy 每日签到脚本 - GitHub Actions 精简版。
 
-作者：88lin
-仓库：https://github.com/88lin/workbuddy-auto-signin
-协议：MIT
-
-签到接口系从桌面端逆向所得，服务端改一版就可能失效——修复都会推到上面这个仓库。
-顺手点个 ⭐ Star，等哪天连签莫名其妙断了，你能一秒把它找回来。
-
-读取本机 WorkBuddy 桌面端的登录会话，调用其签到接口自动领取每日积分：
-  POST {endpoint}/v2/billing/meter/checkin-activity-status  查询签到状态
-  POST {endpoint}/v2/billing/meter/daily-checkin            领取今日积分
-
-响应契约：
-  - 领取成功 : 含 credit 字段，如 {"credit": 100}
-  - 今日已签 : null 或 HTTP 400 + {"code":10001,"msg":"今天已签到，请明天再来"}
-               幂等，两种形态都按"已签"处理，不计失败
-  - 正在处理 : HTTP 429 + {"code":10001,"msg":"请求处理中，请勿重复操作"}
-               同一笔领取的并发保护。回查成功后，已签记为 ALREADY，仍未签记为 DEFERRED。
-               回查失败时记录回查的实际错误。
-  - 业务错误 : {"code": ..., "msg": ...}
-  - 认证拒绝 : HTTP 401；HTTP 403 单独作为权限/业务拒绝处理
-
-签到和成长中心命令通过共享账号目录中的文件锁串行执行（见 _run_lock）。
-签到任务和轮询任务在开机补跑时可能同时触发，运行锁避免两者并发提交领取。
-等锁超时的那一轮跳过，下一次触发时重新检查。
-
-凭据文件由桌面端登录后自动写入；脚本按平台自动探测，或用环境变量
-WORKBUDDY_AUTH_FILE 指定。任何模式下都不会打印令牌，可安全分享。
+云端用法：工作流把 Secret 中的凭据写到临时文件，通过 WORKBUDDY_AUTH_FILE 指给本脚本。
+支持明文 accessToken；加密信封需要本机客户端运行时解密，云端用不了。
 
 用法：
-  python signin.py auto           # 每日自动化：签到 + 成长中心（礼物/任务/补登/兑换/抽奖/Buddy）
-  python signin.py silent         # 同 auto，但结果写日志文件而非 stdout（配合 pythonw.exe 静默运行）
-  python signin.py growth         # 仅成长中心（不签到）
-  python signin.py silent-poll    # 轮询：补签（未签才签）+ 成长中心，空跑不写日志
-  python signin.py silent-growth  # silent-poll 的旧名，行为完全相同（老计划任务仍可用）
-  python signin.py doctor         # 离线检查凭据格式与运行时能力，不解密、不联网
-  python signin.py status         # 仅查签到状态（调试）
-  python signin.py claim          # 仅领取签到（调试，幂等）
-  python signin.py all            # 查签到状态 + 领取（调试）
+  python signin.py auto           # 签到 + 成长中心
+  python signin.py silent         # 同上，结果写日志（Actions 用这个）
+  python signin.py growth         # 只跑成长中心
+  python signin.py silent-poll    # 轮询：补签 + 成长中心，空跑不写日志
+  python signin.py silent-growth  # 同上（旧名兼容）
+  python signin.py status         # 只查签到状态（调试）
+  python signin.py claim          # 只领取签到（调试，幂等）
+  python signin.py all            # 查状态 + 领取（调试）
 
-多账号（一个账号跑完自动切下一个）：
-  python signin.py bind work      # 把客户端当前登录的账号绑定为 work（登录另一个账号后可再 bind 一个）
-  python signin.py accounts       # 查看已绑定账号、当前账号与各自最近一次结果
-  python signin.py use work       # 切换当前账号（单账号命令默认用它）
-  python signin.py unbind work    # 解绑（同时删除该账号的凭据副本）
-  python signin.py auto --account work      # 只跑 work
-  python signin.py auto --account current   # 只跑客户端当前登录账号（忽略账号清单）
-
-绑定了多个账号后，auto / silent / growth / silent-poll / silent-growth 会按"一个账号跑完
-再切下一个"的顺序依次处理全部账号，任一账号失败都不会中断其余账号。桌面端同一时间只能
-登录一个账号，所以每个账号的凭据是在 bind 时做的快照；要更新某个账号的凭据（重新登录后），
-再执行一次 bind <名字> --force。
+环境变量：
+  WORKBUDDY_AUTH_FILE          凭据文件路径
+  WORKBUDDY_SIGNIN_LOG         silent 模式日志路径
+  WORKBUDDY_BUDGET_SECONDS     单次运行预算，默认 420 秒
+  WORKBUDDY_GROWTH_LOG_EMPTY   设为 1 时轮询空跑也写日志
 """
 
-import base64
-import hashlib
 import json
 import math
-import ntpath
 import os
-import plistlib
 import re
 import ssl
-import subprocess
 import sys
-import tempfile
-import threading
 import time
 import urllib.error
-import urllib.request
 import urllib.parse
+import urllib.request
 import uuid
-from contextlib import closing, contextmanager
 from datetime import date, datetime
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
@@ -80,225 +39,46 @@ GROWTH_REPORT_FIELDS = ("remaining_credits", "pending_activities")
 DEFAULT_CAMPAIGN_CODES = ("campaign_reporter_2026",)
 CAMPAIGN_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info")
-# WorkBuddy AI 版（Windows 实测 5.9.4）：凭据 JSON 结构与国内版相同，但文件名带 -ai 后缀、
-# 不写 auth.endpoint，只用 auth.domain = "www.workbuddy.ai" 标明后端；客户端装在
-# WorkBuddyAI\WorkBuddyAI.exe，卸载项名为 "WorkBuddy AI <版本>"。加密信封要由写出它的那个
-# 客户端解密（两版客户端各自持有密钥），因此运行时查找也按版本区分。
-AI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop-ai.info")
-AI_DOMAIN = "www.workbuddy.ai"
-AI_ENDPOINT = "https://www.workbuddy.ai"
-EDITION_CN = "cn"
-EDITION_AI = "ai"
-RUNTIME_LAYOUTS = {
-    # 版本 -> (安装目录名, 可执行文件名, 卸载项 DisplayName 正则)
-    EDITION_CN: ("WorkBuddy", "WorkBuddy.exe",
-                 r"WorkBuddy(?:\s+\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)?"),
-    EDITION_AI: ("WorkBuddyAI", "WorkBuddyAI.exe",
-                 r"WorkBuddy\s*AI(?:\s+\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)?"),
-}
-# CodeBuddy CLI 在 Linux 上使用 XDG 数据目录，凭据文件名与桌面端不同。
-# （issue #4 实测：~/.local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info，
-#  JSON 结构与桌面端一致，签到/成长中心接口全部照常工作）
-CLI_AUTH_BASENAME = os.path.join("CodeBuddyExtension", "Data", "Public", "auth",
-                                 "Tencent-Cloud.coding-copilot.info")
 
-# 伪 HTTP 码：区分"没拿到响应"的两种原因
-CODE_NO_NETWORK = -1   # 连不上/超时
-CODE_BUDGET_OUT = -2   # 本次运行的时间预算已耗尽，主动放弃后续请求
-
-# 计划任务跑满 ExecutionTimeLimit 会被系统直接杀掉，届时 emit 还没执行，当天日志整条
-# 丢失。这里自设更小的预算，确保总能走到写日志那一步。两个任务的时限不同，上限也必须
-# 分开算：签到任务 PT10M、轮询任务 PT5M，各留 60s 给解释器启动和收尾。
-# 这四个常量与 install-windows.ps1 里的 ExecutionTimeLimit 一一对应，改一处就要改另一处。
+CODE_NO_NETWORK = -1
+CODE_BUDGET_OUT = -2
 DEFAULT_BUDGET_SECONDS = 420.0
-MAX_BUDGET_SECONDS = 540.0          # 签到任务 PT10M = 600s - 60s
-# 轮询任务如今也负责补签（见 run_daily），预算比"只跑成长中心"时期宽一些，好让
-# 冷启动重试跑得完；但仍远小于 PT5M，跑不完就早收尾、四小时后再来。
+MAX_BUDGET_SECONDS = 540.0
 POLL_BUDGET_SECONDS = 180.0
-POLL_MAX_BUDGET_SECONDS = 240.0     # 轮询任务 PT5M = 300s - 60s
-# 每轮最多用掉一张补登卡；仅依据服务端活跃日历中明确的当月断登日期操作。
+POLL_MAX_BUDGET_SECONDS = 240.0
 MAKEUP_MAX_PER_RUN = 1
 REQUEST_TIMEOUT = 30
-# 网络类失败的退避节奏（秒）。定时任务最容易撞上的就是"刚开机/刚唤醒"：WiFi 重连、
-# DHCP 续租、VPN 拨通往往要几十秒，而原来的策略是"5 秒后再试一次"——两次都撞在同
-# 一堵墙上，420 秒预算只花掉 5 秒就判了当天死刑。退避到分钟级才真正跨得过这个窗口：
-# 最多 6 次尝试摊开约 3.5 分钟，仍在签到任务的预算内。实际跑几轮由剩余预算决定
-# （见 _request_with_retry 的守卫），轮询任务预算短，会自动少跑几轮。
 NETWORK_RETRY_DELAYS = (5, 15, 30, 60, 90)
-# 5xx 是服务端抖动，不是本机网络没就绪，短促重试即可——干等几分钟既救不了它，
-# 还会把预算耗光，让后面的成长中心一个都跑不成。
 SERVER_RETRY_DELAYS = (3, 10)
 _started_at = None
 _budget_seconds = DEFAULT_BUDGET_SECONDS
-_config_warning = None   # 配置非法时的告警，由 emit 统一带进输出
-
-# 轮询类命令：预算更短，且空跑不落盘。silent-growth 是 silent-poll 的旧名，
-# 已安装的计划任务还在用它，必须继续认。
-POLL_ACTIONS = ("silent-poll", "silent-growth")
-
-# ---- 多账号 ----
-# 账号清单与凭据副本默认放在脚本同目录的 accounts/ 下（可用 WORKBUDDY_ACCOUNTS_DIR 覆盖）。
-# 桌面端同一时刻只保存一个账号的令牌，所以每个账号的凭据是 bind 时的快照；脚本按快照
-# 依次请求，不需要真的在客户端里来回切登录。
-ACCOUNTS_DIRNAME = "accounts"
-ACCOUNTS_REGISTRY_NAME = "accounts.json"
-ACCOUNTS_VERSION = 1
-# 账号名会用于生成凭据副本文件名，只放行"中英文/数字/点/下划线/短横线"，且首字符不能是
-# 符号：这样 "."、".."、"-x"（会被当成命令行参数）这类名字在入口就被挡掉。
-ACCOUNT_NAME_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._-]{0,31}")
-# 这些名字与 --account 的选择器语义冲突（current/client = 客户端当前登录），不允许绑定。
-RESERVED_ACCOUNT_NAMES = ("current", "client")
-# 剩余预算不足以再跑完一个账号时，宁可把它留给下一轮，也不要跑到一半被任务时限强杀。
-ACCOUNT_MIN_SLICE = 30.0
-# 清单读改写由跨进程锁保护；等锁超时说明另一个实例卡住了，直接报错而不是无限等待。
-REGISTRY_LOCK_TIMEOUT = 15.0
-REGISTRY_LOCK_NAME = ".registry.lock"
-# 签到和轮询是两个独立的计划任务。IgnoreNew 只限制同一任务的实例，
-# 因此开机补跑时由运行锁防止两个任务同时提交领取。
-RUN_LOCK_NAME = ".signin.lock"
-# 等锁上限。持锁进程卡死时不能无限等：超时就让本轮跳过，下一个触发点还会再来。
-RUN_LOCK_TIMEOUT = 30.0
-# 服务端说「请求处理中」时，等它落库再回查签到状态的时间。
-CLAIM_IN_FLIGHT_WAIT = 3.0
-
-AUTH_HELPER_TIMEOUT = 10.0
-AUTH_INPUT_LIMIT = 65536
-AUTH_OUTPUT_LIMIT = 65536
-TOKEN_LIMIT = 32768
+_config_warning = None
 _sensitive_values = set()
-AUTH_REASONS = {
-    "INVALID_FORMAT": "登录凭据格式无效，请检查凭据来源和客户端版本",
-    "UID_MISMATCH": "凭据与绑定账号的身份不一致，请重新登录该账号后执行 bind <账号名> --force",
-    "UNSUPPORTED_ENVELOPE": "尚不支持此加密凭据格式，请更新脚本；重新登录不会改变加密格式",
-    "RUNTIME_NOT_FOUND": "未找到 WorkBuddy 客户端，请用 WORKBUDDY_EXE 指定其可执行文件",
-    "INVALID_RUNTIME_PATH": "WORKBUDDY_EXE 不是可用的可执行文件，请核对路径",
-    "RUNTIME_UNAVAILABLE": "客户端运行时不支持所需的原生存储接口，请检查客户端和脚本版本",
-    "KEY_MISMATCH": "凭据与所选客户端的密钥不匹配，请用 WORKBUDDY_EXE 指定对应客户端",
-    "DECRYPT_FAILED": "加密凭据认证失败，请检查客户端版本及凭据是否完整",
-    "HELPER_TIMEOUT": "凭据处理超时，已停止子进程，请稍后重试",
-    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果，请检查客户端和脚本版本",
+TOKEN_LIMIT = 32768
+POLL_ACTIONS = ("silent-poll", "silent-growth")
+CLAIM_IN_FLIGHT_WAIT = 3.0
+KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
+                 "status", "claim", "all", "help")
+_REDEEM_REWARDS = {
+    "7d":  "+2 能量 +1 补登卡 +1 次抽奖",
+    "14d": "+50 积分 +3 能量 +1 补登卡 +1 次抽奖",
+    "28d": "+150 积分 +5 能量 +1 补登卡 +1 次抽奖",
 }
-
-# Fixed code only in argv; the encrypted field travels over stdin. Build material
-# never leaves this process. Only sym-v1 / field / suite 1 is supported.
-AUTH_HELPER_JS = r"""
-'use strict';
-const crypto = require('crypto');
-const inputLimit = 65536;
-const failure = reason => { throw {reason}; };
-const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
-function base64(value, length) {
-  if (typeof value !== 'string' || value.length > inputLimit) failure('INVALID_FORMAT');
-  const bytes = Buffer.from(value, 'base64');
-  if (bytes.toString('base64') !== value || (length !== undefined && bytes.length !== length))
-    failure('INVALID_FORMAT');
-  return bytes;
-}
-function utf8(bytes) {
-  const text = bytes.toString('utf8');
-  if (!Buffer.from(text, 'utf8').equals(bytes)) failure('INVALID_FORMAT');
-  return text;
-}
-function decode(value) {
-  if (!object(value) || Object.keys(value).sort().join(',') !== '$wbEncrypted,envelope' || value.$wbEncrypted !== 1)
-    failure('UNSUPPORTED_ENVELOPE');
-  let envelope;
-  try { envelope = JSON.parse(utf8(base64(value.envelope))); }
-  catch (e) { failure(e.reason || 'INVALID_FORMAT'); }
-  if (!object(envelope) || !Number.isInteger(envelope.suite)) failure('INVALID_FORMAT');
-  if (envelope.suite !== 1) failure('UNSUPPORTED_ENVELOPE');
-  if (Object.keys(envelope).sort().join(',') !== 'authTag,ciphertext,keyId,nonce,suite' ||
-      typeof envelope.keyId !== 'string' || !/^[0-9a-f]{16}$/.test(envelope.keyId)) failure('INVALID_FORMAT');
-  return {keyId: envelope.keyId, nonce: base64(envelope.nonce, 12),
-    tag: base64(envelope.authTag, 16), ciphertext: base64(envelope.ciphertext)};
-}
-function nativeStorage() {
-  try {
-    const storage = process._linkedBinding('electron_browser_workbuddy_storage');
-    if (typeof storage.loggerGet !== 'function') failure('RUNTIME_UNAVAILABLE');
-    return storage;
-  } catch (_) { failure('RUNTIME_UNAVAILABLE'); }
-}
-function decrypt(envelope) {
-  let payload;
-  try { payload = JSON.parse(nativeStorage().loggerGet()); }
-  catch (_) { failure('RUNTIME_UNAVAILABLE'); }
-  let key;
-  let plaintext;
-  try {
-    if (!object(payload) || payload.version !== 1) failure('RUNTIME_UNAVAILABLE');
-    let secret;
-    try { secret = base64(payload.atRestSecretKey, 32); }
-    catch (_) { failure('RUNTIME_UNAVAILABLE'); }
-    const empty = secret.every(b => b === 0);
-    secret.fill(0);
-    if (empty) failure('RUNTIME_UNAVAILABLE');
-    key = crypto.createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest();
-    payload = null;
-    if (crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) !== envelope.keyId)
-      failure('KEY_MISMATCH');
-    const lp = s => {
-      const bytes = Buffer.from(s, 'utf8');
-      const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
-      return Buffer.concat([length, bytes]);
-    };
-    const aad = Buffer.concat([Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
-      lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]), lp(envelope.keyId), Buffer.from([2, 0, 0])]);
-    try {
-      const cipher = crypto.createDecipheriv('aes-256-gcm', key, envelope.nonce, {authTagLength: 16});
-      cipher.setAAD(aad); cipher.setAuthTag(envelope.tag);
-      plaintext = Buffer.concat([cipher.update(envelope.ciphertext), cipher.final()]);
-    } catch (_) { failure('DECRYPT_FAILED'); }
-    const token = utf8(plaintext);
-    if (!token.length || token.length > 32768 || !/^[A-Za-z0-9._~+\/-]+=*$/.test(token))
-      failure('INVALID_FORMAT');
-    return token;
-  } finally {
-    if (key) key.fill(0);
-    if (plaintext) plaintext.fill(0);
-  }
-}
-let chunks = [], size = 0;
-function reply(value) {
-  process.stdout.write(JSON.stringify({version: 1, ...value}), () => process.exit(value.ok ? 0 : 1));
-}
-process.stdin.on('data', chunk => {
-  size += chunk.length;
-  if (size > inputLimit) reply({ok: false, reason: 'INVALID_FORMAT'});
-  else chunks.push(chunk);
-});
-process.stdin.on('error', () => reply({ok: false, reason: 'HELPER_PROTOCOL'}));
-process.stdin.on('end', () => {
-  try {
-    const request = JSON.parse(utf8(Buffer.concat(chunks))); chunks = [];
-    if (!object(request) || request.version !== 1) failure('HELPER_PROTOCOL');
-    if (request.operation === 'probe') {
-      nativeStorage();
-      if (!crypto.getCiphers().includes('aes-256-gcm')) failure('RUNTIME_UNAVAILABLE');
-      reply({ok: true, electron: process.versions.electron || 'unknown'});
-    } else if (request.operation === 'decrypt') {
-      reply({ok: true, accessToken: decrypt(decode(request.value))});
-    } else failure('HELPER_PROTOCOL');
-  } catch (e) {
-    const reasons = ['INVALID_FORMAT','UNSUPPORTED_ENVELOPE','RUNTIME_UNAVAILABLE',
-      'KEY_MISMATCH','DECRYPT_FAILED','HELPER_PROTOCOL'];
-    reply({ok: false, reason: reasons.includes(e.reason) ? e.reason : 'HELPER_PROTOCOL'});
-  }
-});
-"""
+_REDEEM_TIERS = (
+    ("7d",  "starter",   "入门", 7),
+    ("14d", "advanced",  "进阶", 14),
+    ("28d", "legendary", "巅峰", 28),
+)
 
 
 class AuthError(Exception):
-    """Only fixed, non-sensitive messages may cross the credential boundary."""
-
-    def __init__(self, reason, result="AUTH_ERROR"):
+    def __init__(self, reason):
         self.reason = reason
-        self.result = result
-        super().__init__(AUTH_REASONS.get(reason, "本地未找到有效登录会话，请先登录客户端"))
+        super().__init__(reason)
 
     def output(self):
-        return {"result": self.result, "reason": self.reason,
-                "report": str(self), "needs_attention": True}
+        return {"result": "AUTH_ERROR", "reason": self.reason, "needs_attention": True,
+                "report": "登录凭据不可用：%s" % self.reason}
 
 
 def _valid_token(token):
@@ -306,408 +86,44 @@ def _valid_token(token):
             and re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token) is not None)
 
 
-def _session_edition(session):
-    """凭据属于哪一版客户端。只看 auth.domain 与显式 endpoint 的主机名，不解密、不联网。"""
-    auth = session.get("auth") if isinstance(session, dict) else None
-    if not isinstance(auth, dict):
-        return EDITION_CN
-    domain = auth.get("domain")
-    if isinstance(domain, str) and domain.casefold() == AI_DOMAIN:
-        return EDITION_AI
-    endpoint = auth.get("endpoint")
-    if isinstance(endpoint, str) and endpoint:
-        try:
-            if (urllib.parse.urlsplit(endpoint).hostname or "").casefold() == AI_DOMAIN:
-                return EDITION_AI
-        except ValueError:
-            pass
-    return EDITION_CN
-
-
-def session_endpoint(session):
-    """会话实际使用的服务地址：显式 endpoint 优先；缺省时按客户端版本取默认值。"""
-    auth = session.get("auth") or {}
-    default = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
-    return (auth.get("endpoint") or default).rstrip("/")
-
-
 def _validate_session(session):
     if not isinstance(session, dict):
         raise AuthError("INVALID_FORMAT")
-    for field in ("auth", "account"):
-        if session.get(field) is None:
-            raise AuthError("MISSING_SESSION", "NO_SESSION")
-        if not isinstance(session[field], dict):
-            raise AuthError("INVALID_FORMAT")
-    if session["auth"].get("accessToken") in (None, "") or session["account"].get("uid") in (None, ""):
-        raise AuthError("MISSING_SESSION", "NO_SESSION")
-    for source, fields in ((session["account"], ("uid", "enterpriseId")),
-                           (session["auth"], ("domain",))):
-        for field in fields:
-            value = source.get(field)
-            if value not in (None, "") and (not isinstance(value, str) or
-                                      re.fullmatch(r"[\x21-\x7e]{1,2048}", value) is None):
-                raise AuthError("INVALID_FORMAT")
-    endpoint = session["auth"].get("endpoint")
-    if endpoint in (None, ""):
-        endpoint = AI_ENDPOINT if _session_edition(session) == EDITION_AI else DEFAULT_ENDPOINT
-    if not isinstance(endpoint, str) or re.search(r"[\s\x00-\x1f\x7f]", endpoint):
-        raise AuthError("INVALID_FORMAT")
-    try:
-        parsed = urllib.parse.urlsplit(endpoint)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError()
-        parsed.port  # Validate an explicitly supplied port without logging the URL.
-    except ValueError:
-        raise AuthError("INVALID_FORMAT") from None
-
-
-def _token_format(value):
-    if isinstance(value, str):
-        if not _valid_token(value):
-            raise AuthError("INVALID_FORMAT")
-        return "plaintext"
-    if not isinstance(value, dict):
-        raise AuthError("INVALID_FORMAT")
-    if (set(value) != {"$wbEncrypted", "envelope"} or
-            type(value.get("$wbEncrypted")) is not int or value["$wbEncrypted"] != 1):
+    auth = session.get("auth")
+    account = session.get("account")
+    if not isinstance(auth, dict) or not isinstance(account, dict):
+        raise AuthError("MISSING_SESSION")
+    token = auth.get("accessToken")
+    if isinstance(token, dict):
         raise AuthError("UNSUPPORTED_ENVELOPE")
-    try:
-        encoded = value["envelope"]
-        if not isinstance(encoded, str) or not 0 < len(encoded) <= AUTH_INPUT_LIMIT - 1024:
-            raise ValueError()
-        raw = base64.b64decode(encoded, validate=True)
-        if base64.b64encode(raw).decode("ascii") != encoded:
-            raise ValueError()
-        envelope = json.loads(raw.decode("utf-8"))
-        if not isinstance(envelope, dict) or type(envelope.get("suite")) is not int:
-            raise ValueError()
-        if envelope["suite"] != 1:
-            raise AuthError("UNSUPPORTED_ENVELOPE")
-        if set(envelope) != {"suite", "keyId", "nonce", "authTag", "ciphertext"}:
-            raise ValueError()
-        if not isinstance(envelope["keyId"], str) or not re.fullmatch(r"[0-9a-f]{16}", envelope["keyId"]):
-            raise ValueError()
-        for field, length in (("nonce", 12), ("authTag", 16), ("ciphertext", None)):
-            data = envelope[field]
-            if not isinstance(data, str):
-                raise ValueError()
-            decoded = base64.b64decode(data, validate=True)
-            if base64.b64encode(decoded).decode("ascii") != data or (length is not None and len(decoded) != length):
-                raise ValueError()
-        return "sym-v1"
-    except (ValueError, TypeError, KeyError):
-        raise AuthError("INVALID_FORMAT") from None
+    if not _valid_token(token) or account.get("uid") in (None, ""):
+        raise AuthError("MISSING_SESSION")
 
 
-def _mac_runtime(bundle):
-    try:
-        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
-            name = plistlib.load(f).get("CFBundleExecutable")
-        if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
-            return None
-        return os.path.join(bundle, "Contents", "MacOS", name)
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
-
-
-def _registry_text(registry, key, field):
-    """Read only string registry values; expand REG_EXPAND_SZ using Windows."""
-    try:
-        value, kind = registry.QueryValueEx(key, field)
-        if not isinstance(value, str) or kind not in (registry.REG_SZ, registry.REG_EXPAND_SZ):
-            return None
-        if kind == registry.REG_EXPAND_SZ:
-            value = registry.ExpandEnvironmentStrings(value)
-        return value
-    except OSError:
-        return None
-
-
-def _registry_runtime_path(value, icon=False, exe="WorkBuddy.exe"):
-    """Parse a directory or DisplayIcon; never interpret an uninstall command."""
-    if not isinstance(value, str) or re.search(r"[\x00-\x1f\x7f]", value):
-        return None
-    value = value.strip()
-    if value.startswith('"'):
-        suffix = r"(?:\s*,\s*-?\d+)?" if icon else ""
-        match = re.fullmatch(r'"([^"]+)"' + suffix, value)
-        if not match:
-            return None
-        value = match[1]
-    elif '"' in value:
-        return None
-    elif icon:
-        # Only remove the trailing resource index; commas can belong to folders.
-        value = re.sub(r",\s*-?\d+$", "", value).rstrip()
-    if not ntpath.splitdrive(value)[0] or not ntpath.isabs(value):
-        return None
-    if not icon:
-        value = ntpath.join(value, exe)
-    value = ntpath.normpath(value)
-    if ntpath.basename(value).casefold() != exe.casefold():
-        return None
-    return value
-
-
-def _windows_registry_runtimes(edition=EDITION_CN):
-    """Yield existing clients from user/machine uninstall entries, lazily.
-
-    Keep the import and all platform-specific constants inside this Windows-only
-    fallback so importing the script on macOS/Linux needs no winreg module.
-    """
-    if sys.platform != "win32":
-        return
-    try:
-        import winreg
-    except ImportError:
-        return
-    _, exe, display_name = RUNTIME_LAYOUTS[edition]
-    subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-    seen = set()
-    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-            try:
-                with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ | view) as root:
-                    count = winreg.QueryInfoKey(root)[0]
-                    for index in range(count):
-                        try:
-                            with winreg.OpenKey(root, winreg.EnumKey(root, index),
-                                                0, winreg.KEY_READ | view) as entry:
-                                name = _registry_text(winreg, entry, "DisplayName")
-                                if not name or not re.fullmatch(display_name, name.strip(), re.IGNORECASE):
-                                    continue
-                                # A stale InstallLocation must not mask a valid DisplayIcon.
-                                for field in ("InstallLocation", "DisplayIcon"):
-                                    path = _registry_runtime_path(
-                                        _registry_text(winreg, entry, field), icon=field == "DisplayIcon",
-                                        exe=exe)
-                                    if path and ntpath.normcase(path) not in seen:
-                                        seen.add(ntpath.normcase(path))
-                                        if os.path.isfile(path):
-                                            yield path
-                        except OSError:
-                            # Deleted entries and access-denied subkeys are normal.
-                            continue
-            except OSError:
-                continue
-
-
-def _parse_semver(text):
-    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", text):
-        return None
-    return tuple(int(part) for part in text.split("."))
-
-
-def _read_version_dir_executable(versions_dir, version, exe_name):
-    candidate = os.path.join(versions_dir, version, exe_name)
-    if (os.path.isfile(candidate) and (os.name == "nt" or os.access(candidate, os.X_OK))
-            and os.path.normcase(os.path.realpath(candidate)) == os.path.normcase(candidate)):
-        return candidate
-    return None
-
-
-def _resolve_versioned_runtime(exe_path):
-    """Find the Windows client binary in the active version directory."""
-    root = os.path.realpath(os.path.dirname(exe_path))
-    versions_dir = os.path.join(root, "versions")
-    if not os.path.isdir(versions_dir):
-        return exe_path
-    stem, ext = os.path.splitext(os.path.basename(exe_path))
-    exe_name = stem + "-app" + ext
-    try:
-        with open(os.path.join(root, "activation.record"), "r", encoding="utf-8") as f:
-            lines = f.read(4096).splitlines()
-        if len(lines) >= 4 and lines[0] == "WB-ACTIVATION-1" and _parse_semver(lines[3]):
-            found = _read_version_dir_executable(versions_dir, lines[3], exe_name)
-            if found:
-                return found
-    except (OSError, UnicodeError):
-        pass
-
-    try:
-        versions = [(number, name) for name in os.listdir(versions_dir)
-                    if (number := _parse_semver(name))]
-    except OSError:
-        return exe_path
-    for _, name in sorted(versions, reverse=True):
-        found = _read_version_dir_executable(versions_dir, name, exe_name)
-        if found:
-            return found
-    return exe_path
-
-
-def _runtime_version_info(runtime_path):
-    ver_dir = os.path.dirname(runtime_path)
-    is_versioned = os.path.basename(os.path.dirname(ver_dir)).casefold() == "versions"
-    version = os.path.basename(ver_dir)
-    return is_versioned, version if is_versioned and _parse_semver(version) else None
-
-
-def _parse_helper_reply(raw_bytes):
-    """Parse JSON helper reply from stdout, tolerating launcher prefix log lines."""
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeError:
-        raise AuthError("HELPER_PROTOCOL") from None
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped.startswith("{"):
-            continue
-        try:
-            obj = json.loads(stripped)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and type(obj.get("version")) is int and obj["version"] == 1:
-            return obj
-    raise AuthError("HELPER_PROTOCOL")
-
-
-def find_workbuddy_runtime(edition=EDITION_CN):
-    """找与凭据同版本的客户端运行时。WORKBUDDY_EXE 显式指定时始终优先。
-
-    国内版与 AI 版互不回退：另一版客户端解不开这份信封（只会得到 KEY_MISMATCH），
-    找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 暂只支持国内版的 WorkBuddy.app。
-    """
-    override = os.environ.get("WORKBUDDY_EXE")
+def find_auth_file():
+    """优先 WORKBUDDY_AUTH_FILE；否则探测本机桌面端默认路径（本地调试用）。"""
+    override = os.environ.get("WORKBUDDY_AUTH_FILE")
     if override:
-        path = os.path.abspath(os.path.expanduser(override))
-        if not os.path.isfile(path) or (os.name != "nt" and not os.access(path, os.X_OK)):
-            raise AuthError("INVALID_RUNTIME_PATH")
-        return path
+        return (override if os.path.exists(override) else None), [override]
     home = os.path.expanduser("~")
-    candidates = []
-    if sys.platform == "win32":
-        folder, exe, _ = RUNTIME_LAYOUTS[edition]
-        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-        candidates.append(os.path.join(local, "Programs", folder, exe))
-        for name in ("ProgramFiles", "ProgramFiles(x86)"):
-            if os.environ.get(name):
-                candidates.append(os.path.join(os.environ[name], folder, exe))
-    elif sys.platform == "darwin" and edition == EDITION_CN:
-        candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
-                      for root in ("/Applications", os.path.join(home, "Applications"))]
-    elif sys.platform == "linux" and edition == EDITION_CN:
-        candidates.append("/opt/WorkBuddy/workbuddy")
-    for path in candidates:
-        if path and os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
-            runtime = os.path.abspath(path)
-            return _resolve_versioned_runtime(runtime) if sys.platform == "win32" else runtime
-    if sys.platform == "win32":
-        with closing(_windows_registry_runtimes(edition)) as entries:
-            registered = next(entries, None)
-        if registered:
-            return _resolve_versioned_runtime(registered)
-    raise AuthError("RUNTIME_NOT_FOUND")
-
-
-def _run_auth_helper(exe, request):
-    """Bound every pipe and deadline; never include captured data in exceptions."""
-    data = json.dumps(dict(request, version=1), ensure_ascii=True).encode("ascii")
-    if len(data) > AUTH_INPUT_LIMIT:
-        raise AuthError("INVALID_FORMAT")
-    timeout = min(AUTH_HELPER_TIMEOUT, _budget_left())
-    if timeout <= 0:
-        raise AuthError("HELPER_TIMEOUT")
-    env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith(("NODE_", "ELECTRON_", "WORKBUDDY_"))}
-    env["ELECTRON_RUN_AS_NODE"] = "1"
-    try:
-        process = subprocess.Popen([exe, "-e", AUTH_HELPER_JS], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   env=env, shell=False,
-                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except OSError:
-        raise AuthError("RUNTIME_UNAVAILABLE") from None
-    output = {}
-    failed = threading.Event()
-
-    def read_pipe(name, pipe, limit):
-        try:
-            captured = pipe.read(limit + 1)
-            if len(captured) > limit:
-                failed.set()
-                process.kill()
-            else:
-                output[name] = captured
-        except OSError:
-            failed.set()
-
-    def write_pipe():
-        try:
-            process.stdin.write(data)
-            process.stdin.close()
-        except OSError:
-            failed.set()
-
-    workers = [threading.Thread(target=read_pipe, args=("stdout", process.stdout, AUTH_OUTPUT_LIMIT), daemon=True),
-               threading.Thread(target=read_pipe, args=("stderr", process.stderr, 8192), daemon=True),
-               threading.Thread(target=write_pipe, daemon=True)]
-    deadline = time.monotonic() + timeout
-    try:
-        for worker in workers:
-            worker.start()
-        try:
-            process.wait(timeout=max(0.001, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise AuthError("HELPER_TIMEOUT") from None
-        for worker in workers:
-            worker.join(max(0, deadline - time.monotonic()))
-        if any(worker.is_alive() for worker in workers):
-            raise AuthError("HELPER_TIMEOUT")
-        if failed.is_set():
-            raise AuthError("HELPER_PROTOCOL")
-        reply = _parse_helper_reply(output.get("stdout", b""))
-        if reply.get("ok") is False and process.returncode == 1:
-            reason = reply.get("reason")
-            raise AuthError(reason if isinstance(reason, str) and reason in AUTH_REASONS else "HELPER_PROTOCOL")
-        if reply.get("ok") is not True or process.returncode != 0:
-            raise AuthError("HELPER_PROTOCOL")
-        if request["operation"] == "decrypt":
-            if set(reply) != {"version", "ok", "accessToken"} or not _valid_token(reply.get("accessToken")):
-                raise AuthError("HELPER_PROTOCOL")
-        elif (set(reply) != {"version", "ok", "electron"} or not isinstance(reply.get("electron"), str)
-              or re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", reply["electron"]) is None):
-            raise AuthError("HELPER_PROTOCOL")
-        return reply
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        for worker in workers:
-            if worker.ident is not None:
-                worker.join(1)
-        # Avoid blocking on a pipe held by an incompatible runtime's descendant.
-        if not any(worker.is_alive() for worker in workers):
-            for pipe in (process.stdin, process.stdout, process.stderr):
-                pipe.close()
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    candidates = [
+        os.path.join(local, AUTH_BASENAME),
+        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),
+        os.path.join(home, ".config", AUTH_BASENAME),
+        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c, candidates
+    return None, candidates
 
 
 def resolve_session(session):
+    """云端只接受明文 token，不做运行时解密。"""
     _validate_session(session)
-    token = session["auth"]["accessToken"]
-    if _token_format(token) != "plaintext":
-        token = _run_auth_helper(find_workbuddy_runtime(_session_edition(session)),
-                                 {"operation": "decrypt", "value": token})["accessToken"]
-    _sensitive_values.add(token)
-    return dict(session, auth=dict(session["auth"], accessToken=token))
-
-
-def run_doctor(session):
-    _validate_session(session)
-    kind = _token_format(session["auth"]["accessToken"])
-    out = {"result": "AUTH_READY", "credential_format": kind, "needs_attention": False,
-           "report": "本地凭据格式有效；未验证服务端登录状态", "online_checked": False}
-    if kind == "sym-v1":
-        runtime = find_workbuddy_runtime(_session_edition(session))
-        probe = _run_auth_helper(runtime, {"operation": "probe"})
-        is_versioned, client_version = _runtime_version_info(runtime)
-        out.update(runtime=runtime, electron_version=probe["electron"],
-                   versioned_runtime=is_versioned,
-                   report="已识别加密凭据，运行时具备解密能力；未提取密钥、未验证解密或服务端登录状态")
-        if client_version:
-            out["client_version"] = client_version
-    return out
+    _sensitive_values.add(session["auth"]["accessToken"])
+    return session
 
 
 def _auth_failure(code, step=None):
@@ -754,23 +170,13 @@ def _parse_budget(default=DEFAULT_BUDGET_SECONDS, maximum=MAX_BUDGET_SECONDS):
     return val, None
 
 
-def _start_budget(action=None, accounts=1):
-    """启动预算时钟；配置非法时记下告警，由 emit 带进输出而不是静默回落。
-
-    轮询类命令（silent-poll / silent-growth）用更短的默认值和更低的上限，用户显式设置
-    环境变量时仍以环境变量为准，但同样夹在该命令自己的上限内。
-
-    accounts > 1 时把默认值抬到"每个账号至少 ACCOUNT_MIN_SLICE 秒"，否则 6 个账号
-    分 180 秒每人才 30 秒，连一次冷启动重试都跑不完。上限仍是任务时限，不会被抬穿。
-    """
+def _start_budget(action=None):
+    """启动预算时钟；轮询命令用更短的默认值和上限。"""
     global _started_at, _budget_seconds, _config_warning
     if action in POLL_ACTIONS:
         default, maximum = POLL_BUDGET_SECONDS, POLL_MAX_BUDGET_SECONDS
     else:
         default, maximum = DEFAULT_BUDGET_SECONDS, MAX_BUDGET_SECONDS
-    count = max(1, int(accounts or 1))
-    if count > 1:
-        default = max(default, min(maximum, ACCOUNT_MIN_SLICE * count))
     _budget_seconds, _config_warning = _parse_budget(default, maximum)
     _started_at = time.monotonic()
 
@@ -780,58 +186,6 @@ def _budget_left():
     if _started_at is None:
         return _budget_seconds
     return _budget_seconds - (time.monotonic() - _started_at)
-
-
-def _budget_snapshot():
-    return _started_at, _budget_seconds
-
-
-def _budget_restore(snapshot):
-    global _started_at, _budget_seconds
-    _started_at, _budget_seconds = snapshot
-
-
-def _budget_slice(seconds):
-    """把当前预算换成"某个账号的时间片"，退出时由 _budget_restore 还原总预算。
-
-    多账号轮转必须在同一份总预算内切分：每个账号看到的 _budget_left() 是它自己的
-    时间片，这样内部所有"预算耗尽就跳过"的判断无需改动，而账号之间不会互相透支。
-    """
-    global _started_at, _budget_seconds
-    _started_at = time.monotonic()
-    _budget_seconds = max(0.0, float(seconds))
-
-
-def find_auth_file():
-    """按平台探测 WorkBuddy 桌面端写出的登录凭据文件，支持环境变量覆盖。
-
-    返回 (path_or_None, looked_in) —— looked_in 始终是脚本实际检查过的路径列表，
-    供 NO_AUTH 报错时显示，避免与代码实现漂移。
-    """
-    override = os.environ.get("WORKBUDDY_AUTH_FILE")
-    if override:
-        # 环境变量优先，但文件不存在时单独报告，不给无关建议
-        return (override if os.path.exists(override) else None), [override]
-    home = os.path.expanduser("~")
-    local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-    xdg_data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    candidates = [
-        os.path.join(local, AUTH_BASENAME),                                  # Windows 桌面端
-        os.path.join(local, AI_AUTH_BASENAME),                               # Windows 桌面端（AI 版）
-        os.path.join(local, CLI_AUTH_BASENAME),                              # Windows CodeBuddy CLI / 插件
-        os.path.join(home, "Library", "Application Support", AUTH_BASENAME),  # macOS 桌面端
-        os.path.join(xdg_data, CLI_AUTH_BASENAME),                           # Linux CodeBuddy CLI
-    ]
-    if sys.platform == "linux":
-        candidates.append(os.path.join(xdg_data, AUTH_BASENAME))              # Linux 桌面端
-    candidates.extend([
-        os.path.join(home, ".config", AUTH_BASENAME),                        # Linux（旧猜测，保留）
-        os.path.join(home, ".workbuddy", "auth", "workbuddy-desktop.info"),  # 兜底
-    ])
-    for c in candidates:
-        if os.path.exists(c):
-            return c, candidates
-    return None, candidates
 
 
 def read_credential_bytes(auth_file, attempts=3, delay=2.0):
@@ -869,688 +223,6 @@ def load_session_retry(auth_file, attempts=3, delay=2.0):
             if i < attempts - 1:
                 time.sleep(delay)
     raise last
-
-
-# ---------------------------------------------------------------------------
-# 多账号：账号清单、凭据快照与轮转
-# ---------------------------------------------------------------------------
-# 桌面端同一时刻只保存一个账号的令牌，切换账号必须重新登录。所以每个账号的凭据是在
-# bind 时原样复制 *.info：保留源文件的明文/加密格式，不保存运行时解密得到的明文。
-# 定时任务直接按快照依次请求，不需要、也不会去动客户端当前登录的账号。
-
-class AccountsError(Exception):
-    """账号管理相关的固定错误；消息里绝不带令牌。"""
-
-    def __init__(self, result, report, **extra):
-        self.result = result
-        self.report = report
-        self.extra = extra
-        super().__init__(report)
-
-    def output(self):
-        out = {"result": self.result, "report": self.report, "needs_attention": True}
-        out.update(self.extra)
-        return out
-
-
-def accounts_dir():
-    """账号清单目录：WORKBUDDY_ACCOUNTS_DIR 优先，否则脚本同目录的 accounts/。"""
-    override = (os.environ.get("WORKBUDDY_ACCOUNTS_DIR") or "").strip()
-    if override:
-        return os.path.abspath(os.path.expanduser(override))
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), ACCOUNTS_DIRNAME)
-
-
-def _registry_path():
-    return os.path.join(accounts_dir(), ACCOUNTS_REGISTRY_NAME)
-
-
-def _empty_registry():
-    return {"version": ACCOUNTS_VERSION, "active": None, "accounts": []}
-
-
-def _valid_account_name(name):
-    return isinstance(name, str) and ACCOUNT_NAME_RE.fullmatch(name) is not None
-
-
-def _atomic_write(path, data, mode=0o600):
-    """原子写文件：先写同目录临时文件再 os.replace，避免中断留下半截 JSON。"""
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.chmod(tmp, mode)   # Windows 上基本无效；POSIX 上确保 0600
-        except OSError:
-            pass
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _credential_filename(name):
-    """哈希区分显示名称，独立版本确保清单提交前不会覆盖旧快照。"""
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:20]
-    return "acct-%s-%s.info" % (digest, uuid.uuid4().hex)
-
-
-def _try_lock(handle):
-    """非阻塞抢一把跨进程文件锁；被别的进程占着时抛 OSError。"""
-    handle.seek(0)
-    if os.name == "nt":
-        import msvcrt
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _acquire_registry_lock(handle, timeout):
-    """尝试获取清单锁；拿不到就短睡重试，超时抛 AccountsError。"""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            _try_lock(handle)
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise AccountsError("ERROR", "账号清单正被另一个进程占用，请稍后重试")
-            time.sleep(0.05)
-
-
-def _unlock(handle):
-    try:
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-@contextmanager
-def _registry_lock(timeout=REGISTRY_LOCK_TIMEOUT):
-    """保护清单的完整读改写；os.replace 只保证单次替换完整，挡不住并发丢更新。
-
-    账号管理命令与定时任务可能同时运行：_record_account_run 若读到旧清单后再写回，
-    期间完成的 unbind 会被复活（条目还在、快照已删）。所以所有 load→修改→save 都
-    必须在同一把跨进程锁里完成。
-    """
-    directory = accounts_dir()
-    os.makedirs(directory, exist_ok=True)
-    handle = open(os.path.join(directory, REGISTRY_LOCK_NAME), "a+b")
-    try:
-        _acquire_registry_lock(handle, timeout)
-        try:
-            yield
-        finally:
-            _unlock(handle)
-    finally:
-        handle.close()
-
-
-@contextmanager
-def _run_lock(timeout=RUN_LOCK_TIMEOUT):
-    """串行化会打签到/成长中心接口的命令；yield True 表示本轮可以跑。
-
-    等锁超时时，调用方跳过本轮，下一次触发时重新检查。
-    用文件锁而不是 PID 文件：进程被任务计划强杀时操作系统会随句柄一起释放锁，
-    不会留下一个永远没人清理的 stale 锁把后续每一轮都挡掉。
-
-    锁本身建不起来（目录不可写等）时放行——宁可退回原来的并发行为，也不能让签到
-    因为一把辅助锁而彻底跑不了。
-    """
-    try:
-        directory = accounts_dir()
-        os.makedirs(directory, exist_ok=True)
-        handle = open(os.path.join(directory, RUN_LOCK_NAME), "a+b")
-    except OSError:
-        yield True
-        return
-    acquired = False
-    try:
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                _try_lock(handle)
-                acquired = True
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.2)
-        yield acquired
-    finally:
-        if acquired:
-            _unlock(handle)
-        handle.close()
-
-
-def _snapshot_state(entry):
-    """返回 (path, usable)：文件存在、凭据结构/令牌格式合法且未过期才算可用。
-
-    选择阶段只做本地格式检查（_validate_session + _token_format），不解密、不联网：
-    受支持的加密信封仍然算可用。能解析 JSON 但缺少 auth/account、令牌格式非法，
-    或快照里的 UID 与清单记录对不上，都不能算"可用"。
-    """
-    path = credential_path(entry)
-    if not os.path.exists(path):
-        return path, False
-    try:
-        session = load_session(path)
-        _validate_session(session)
-        _token_format(session["auth"]["accessToken"])
-    except (OSError, ValueError, UnicodeError, AuthError):
-        return path, False
-    if entry.get("uid") and session["account"].get("uid") != entry["uid"]:
-        return path, False
-    return path, _session_expired(session) is None
-
-
-def _account_entry(item):
-    """校验清单里的单条记录；任何结构问题都当作清单损坏，绝不猜。"""
-    if not isinstance(item, dict):
-        raise AccountsError("ERROR", "账号清单格式无效（记录不是对象）")
-    name = item.get("name")
-    if not _valid_account_name(name):
-        raise AccountsError("ERROR", "账号清单里有无效的账号名（应为合法名称字符串）")
-    credential = item.get("credential")
-    if (not isinstance(credential, str) or not credential
-            or os.path.basename(credential) != credential or credential in (".", "..")
-            or "\\" in credential or ":" in credential
-            or credential.rstrip(" .").casefold() in
-            (ACCOUNTS_REGISTRY_NAME.casefold(), REGISTRY_LOCK_NAME.casefold())):
-        raise AccountsError("ERROR", "账号「%s」的凭据文件名无效" % name)
-
-    def text(field, limit):
-        value = item.get(field)
-        if value in (None, ""):
-            return ""
-        if (not isinstance(value, str) or len(value) > limit
-                or re.search(r"[\x00-\x1f\x7f]", value)):
-            raise AccountsError("ERROR", "账号「%s」的字段 %s 无效" % (name, field))
-        return value
-
-    return {"name": name, "uid": text("uid", 256), "endpoint": text("endpoint", 2048),
-            "credential": credential, "bound_at": text("bound_at", 64),
-            "last_run_at": text("last_run_at", 64), "last_result": text("last_result", 64),
-            "last_code": as_int(item.get("last_code"), 0)}
-
-
-def _registry_from(data):
-    if not isinstance(data, dict):
-        raise AccountsError("ERROR", "账号清单格式无效（不是 JSON 对象）")
-    version = data.get("version")
-    if type(version) is not int or version != ACCOUNTS_VERSION:
-        raise AccountsError("ERROR", "账号清单版本不受支持（应为受支持的整数版本），"
-                            "请修复清单后重试")
-    raw = data.get("accounts", [])
-    if not isinstance(raw, list):
-        raise AccountsError("ERROR", "账号清单格式无效（accounts 不是数组）")
-    entries = []
-    names = set()
-    for item in raw:
-        entry = _account_entry(item)
-        if entry["name"] in names:
-            raise AccountsError("ERROR", "账号清单里有重复的账号名「%s」" % entry["name"])
-        names.add(entry["name"])
-        entries.append(entry)
-    active = data.get("active")
-    # active 必须是账号名或 null：数组/对象会让 `active not in names` 抛 TypeError，
-    # 那会绕过 credential_plan 的 AccountsError 回退，让整轮签到直接退出。
-    if active is not None and not isinstance(active, str):
-        raise AccountsError("ERROR", "账号清单的 active 字段无效（应为账号名或 null）")
-    if active not in names:
-        active = entries[0]["name"] if entries else None
-    return {"version": ACCOUNTS_VERSION, "active": active, "accounts": entries}
-
-
-def load_registry():
-    """读账号清单；文件不存在视为"还没绑定账号"，内容损坏则明确报错。"""
-    path = _registry_path()
-    if not os.path.exists(path):
-        return _empty_registry()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError) as e:
-        raise AccountsError("ERROR", "账号清单读取失败（%s: %s），请修复或删除 %s"
-                            % (type(e).__name__, e, path)) from None
-    return _registry_from(data)
-
-
-def save_registry(registry):
-    registry = _registry_from(registry)
-    _atomic_write(_registry_path(),
-                  (json.dumps(registry, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-
-
-def _unbind_credential_path(entry):
-    """确定的暂存路径让解绑在移动后意外中断时仍能恢复原有凭据。"""
-    digest = hashlib.sha256(entry["credential"].encode("utf-8")).hexdigest()
-    return os.path.join(accounts_dir(), ".unbind-%s.info" % digest)
-
-
-def credential_path(entry):
-    path = os.path.join(accounts_dir(), entry["credential"])
-    staged = _unbind_credential_path(entry)
-    return staged if not os.path.exists(path) and os.path.isfile(staged) else path
-
-
-def find_account(name):
-    registry = load_registry()
-    for entry in registry["accounts"]:
-        if entry["name"] == name:
-            return entry
-    raise AccountsError("ERROR", "未绑定账号「%s」；用 signin.py accounts 查看已绑定账号" % name)
-
-
-def _uid_hint(uid):
-    """对外展示只给 uid 前缀：够区分账号，又不把完整身份标识写进日志。"""
-    return (uid[:8] + "…") if uid else ""
-
-
-def order_accounts(registry):
-    """轮转顺序：按"上次运行时间"从早到晚，没跑过的优先。
-
-    这样被 DEFERRED 的账号（这一轮没轮到、last_run_at 没更新）下一轮自然排到最前面，
-    连续多轮预算不足时也不会永远只跑同一个账号。只有在还没跑过的账号之间才让当前
-    账号优先，保证首次轮转符合使用者的预期。
-
-    last_run_at 是 ISO 时间串，同一格式下字典序即时间序。
-    """
-    active = registry.get("active")
-
-    def sort_key(account):
-        stamp = account.get("last_run_at") or ""
-        # 没跑过的账号里，当前账号排最前；一旦跑过就只按时间排。
-        return (stamp, 0 if (not stamp and account["name"] == active) else 1, account["name"])
-
-    return sorted(registry["accounts"], key=sort_key)
-
-
-def _identity_sort_key(group, active):
-    """一个登录身份（同 uid 的多份快照）的轮转排序键。
-
-    取组内所有快照 last_run_at 的最大值：只要这个身份跑过（不管这一轮实际执行的是
-    哪一份快照），它就不该继续靠"过期别名的空时间"排在最前面。只有整个身份从未运行
-    过时，才让当前账号优先。这样既兼容既有清单里的历史记录，也不需要把没执行的
-    过期别名标成成功。
-    """
-    last = max((account.get("last_run_at") or "" for account in group), default="")
-    is_active = any(account["name"] == active for account in group)
-    return (last, 0 if (not last and is_active) else 1)
-
-
-def _expires_text(value):
-    try:
-        stamp = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return ""
-    if not math.isfinite(stamp) or stamp <= 0:
-        return ""
-    try:
-        return datetime.fromtimestamp(stamp / 1000.0).strftime("%Y-%m-%d %H:%M")
-    except (OverflowError, OSError, ValueError):
-        return ""
-
-
-def _session_expired(session):
-    """凭据快照是否已过期；过期返回展示用时间串，未过期/无法判断返回 None。
-
-    快照里的 expiresAt 是客户端上次刷新时写下的，过了这个时间令牌必然失效，
-    提前判掉可以省掉一次注定 401 的请求，也能把"该重新登录哪个账号"说清楚。
-    """
-    auth = session.get("auth") if isinstance(session, dict) else None
-    if not isinstance(auth, dict):
-        return None
-    text = _expires_text(auth.get("expiresAt"))
-    try:
-        expires = float(auth.get("expiresAt"))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if text and math.isfinite(expires) and expires <= time.time() * 1000:
-        return text
-    return None
-
-
-def bind_account(name, source=None, force=False):
-    """把一份登录凭据绑定为账号快照；返回可汇报的摘要（绝不含令牌）。"""
-    if not _valid_account_name(name):
-        raise AccountsError("ERROR", "账号名无效：只能用中英文、数字、点、下划线、短横线，"
-                                     "1-32 个字符，且不能以符号开头")
-    if name.lower() in RESERVED_ACCOUNT_NAMES:
-        raise AccountsError("ERROR", "「%s」是保留名：--account current/client 已经表示客户端"
-                                     "当前登录，请换一个账号名" % name)
-    if source is not None and not os.fspath(source).strip():
-        raise AccountsError("ERROR", "--from 的凭据文件路径不能为空")
-    path = source if source is not None else find_auth_file()[0]
-    if not path:
-        raise AccountsError("NO_AUTH", "未找到当前登录凭据，请先登录 WorkBuddy 桌面端，"
-                                       "或用 --from 指定凭据文件")
-    if not os.path.isfile(path):
-        raise AccountsError("NO_AUTH", "凭据文件不存在：%s" % path)
-    try:
-        raw = read_credential_bytes(path)
-    except OSError as e:
-        raise AccountsError("ERROR", "读取凭据文件失败（%s），请确认客户端没有独占锁定该文件"
-                            % type(e).__name__) from None
-    try:
-        session = json.loads(raw.decode("utf-8"))
-        _validate_session(session)
-        _token_format(session["auth"]["accessToken"])
-    except AuthError as e:
-        raise AccountsError("ERROR", "这份凭据不能用来绑定账号：%s" % e) from None
-    except (ValueError, UnicodeError):
-        raise AccountsError("ERROR", "凭据文件不是合法 JSON：%s" % path) from None
-
-    uid = session["account"]["uid"]
-    endpoint = session_endpoint(session)
-    credential = _credential_filename(name)
-    target = os.path.join(accounts_dir(), credential)
-    target_key = os.path.normcase(os.path.abspath(target))
-    cleanup_path = None
-    with _registry_lock():
-        registry = load_registry()
-        previous = None
-        for other in registry["accounts"]:
-            if other["name"] == name:
-                previous = other
-                if not force:
-                    raise AccountsError("ERROR", "账号「%s」已绑定；要更新凭据请加 --force" % name)
-            elif other["name"].lower() == name.lower() and not force:
-                # Windows 上 work / Work 在列表里几乎无法分辨，未加 --force 时拒绝。
-                raise AccountsError("ERROR", "已有账号「%s」与「%s」只差大小写；"
-                                             "确实要同时保留请加 --force" % (other["name"], name))
-            elif other["uid"] == uid and not force:
-                raise AccountsError("ERROR", "该登录账号已绑定为「%s」；如需重复绑定请加 --force"
-                                    % other["name"])
-            if other["name"] != name and \
-                    os.path.normcase(os.path.abspath(credential_path(other))) == target_key:
-                raise AccountsError("ERROR", "账号「%s」的凭据文件与新账号冲突，请先解绑它"
-                                    % other["name"])
-
-        entry = _account_entry({
-            "name": name, "uid": uid, "endpoint": endpoint, "credential": credential,
-            "bound_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "last_run_at": "", "last_result": "", "last_code": 0})
-        # 发布新版本的引用后才能删除旧快照；清单提交失败时旧引用/内容保持不变。
-        try:
-            _atomic_write(target, raw)
-            accounts = [entry if a["name"] == name else a for a in registry["accounts"]]
-            if previous is None:
-                accounts.append(entry)
-            registry["accounts"] = accounts
-            if not registry.get("active"):
-                registry["active"] = name
-            save_registry(registry)
-        except Exception:
-            try:
-                os.unlink(target)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                raise AccountsError("ERROR", "绑定未提交，原有账号未更新；新凭据清理失败，"
-                                    "请解除文件占用后删除：%s" % target) from None
-            raise
-
-        # 旧版本用账号名直接做文件名，--force 更新后会留下没人引用的旧快照（含令牌）。
-        stale = credential_path(previous) if previous else None
-        if stale:
-            stale_key = os.path.normcase(os.path.abspath(stale))
-            if stale_key == target_key or any(
-                    os.path.normcase(os.path.abspath(credential_path(a))) == stale_key
-                    for a in registry["accounts"]):
-                stale = None
-        if stale:
-            try:
-                os.unlink(stale)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                cleanup_path = stale
-
-    out = {"account": name, "uid": _uid_hint(uid), "endpoint": endpoint,
-           "credential": target,
-           "active": registry["active"],
-           "report": "已绑定账号「%s」（uid %s），当前共 %d 个账号%s" % (
-               name, _uid_hint(uid) or "-", len(accounts),
-               "；当前账号是「%s」" % registry["active"] if registry["active"] else "")}
-    if cleanup_path:
-        out.update(needs_attention=True, credential_cleanup_path=cleanup_path)
-        out["report"] += "；绑定已更新，但旧凭据未能删除，请解除文件占用后删除：%s" % cleanup_path
-    return out
-
-
-def use_account(name):
-    with _registry_lock():
-        registry = load_registry()
-        entry = next((a for a in registry["accounts"] if a["name"] == name), None)
-        if entry is None:
-            raise AccountsError("ERROR", "未绑定账号「%s」；用 signin.py accounts 查看已绑定账号"
-                                % name)
-        registry["active"] = name
-        save_registry(registry)
-    return {"account": name, "uid": _uid_hint(entry["uid"]), "active": name,
-            "report": "当前账号已切换为「%s」" % name}
-
-
-def unbind_account(name):
-    with _registry_lock():
-        registry = load_registry()
-        entry = next((a for a in registry["accounts"] if a["name"] == name), None)
-        if entry is None:
-            raise AccountsError("ERROR", "未绑定账号「%s」；用 signin.py accounts 查看已绑定账号"
-                                % name)
-        registry["accounts"] = [a for a in registry["accounts"] if a["name"] != name]
-        if registry.get("active") == name:
-            registry["active"] = registry["accounts"][0]["name"] if registry["accounts"] else None
-        removed = False
-        path = credential_path(entry)
-        path_key = os.path.normcase(os.path.abspath(path))
-        shared = any(os.path.normcase(os.path.abspath(credential_path(a))) == path_key
-                     for a in registry["accounts"])
-        staged = None
-        if not shared:
-            staged = _unbind_credential_path(entry)
-            try:
-                # 先移动快照：文件被占用时保留绑定，用户可按同一名称重试。
-                if path != staged:
-                    os.replace(path, staged)
-            except FileNotFoundError:
-                staged = None
-            except OSError:
-                raise AccountsError("ERROR", "凭据副本暂时无法移除，账号仍绑定；请解除文件占用后"
-                                    "重试 signin.py unbind %s" % name) from None
-        try:
-            save_registry(registry)
-        except Exception:
-            if staged:
-                try:
-                    os.replace(staged, path)
-                except OSError:
-                    raise AccountsError("ERROR", "解绑未提交，凭据保留在 %s；请恢复到 %s 后重试"
-                                        % (staged, path)) from None
-            raise
-        cleanup_path = None
-        if staged:
-            try:
-                os.unlink(staged)
-                removed = True
-            except FileNotFoundError:
-                removed = True
-            except OSError:
-                cleanup_path = staged
-    out = {"account": name, "credential_removed": removed, "active": registry.get("active"),
-           "report": "已解绑账号「%s」，还剩 %d 个账号" % (name, len(registry["accounts"]))}
-    if cleanup_path:
-        out.update(needs_attention=True, credential_cleanup_path=cleanup_path)
-        out["report"] += "；凭据未能删除，请解除文件占用后删除：%s" % cleanup_path
-    return out
-
-
-def _credential_expiry_text(path):
-    try:
-        session = load_session(path)
-    except (OSError, ValueError, UnicodeError):
-        return ""
-    auth = session.get("auth") if isinstance(session, dict) else None
-    return _expires_text(auth.get("expiresAt") if isinstance(auth, dict) else None)
-
-
-def list_accounts():
-    registry = load_registry()
-    rows = []
-    for entry in registry["accounts"]:
-        rows.append({
-            "name": entry["name"],
-            "uid": _uid_hint(entry["uid"]),
-            "endpoint": entry["endpoint"],
-            "active": entry["name"] == registry.get("active"),
-            "credential_exists": os.path.exists(credential_path(entry)),
-            "expires_at": _credential_expiry_text(credential_path(entry)),
-            "last_run_at": entry["last_run_at"],
-            "last_result": entry["last_result"],
-        })
-    if rows:
-        report = "已绑定 %d 个账号：%s" % (len(rows), "，".join(
-            ("%s（当前）" if row["active"] else "%s") % row["name"] for row in rows))
-    else:
-        report = "还没有绑定任何账号；先登录 WorkBuddy 桌面端，再运行 signin.py bind <账号名>"
-    return {"count": len(rows), "active": registry.get("active"), "accounts": rows,
-            "directory": accounts_dir(), "report": report}
-
-
-def _missing_auth_error():
-    """凭据完全找不到时的 NO_AUTH；保留"环境变量指错了"这个更有用的诊断。"""
-    _, looked_in = find_auth_file()
-    override = os.environ.get("WORKBUDDY_AUTH_FILE")
-    if override:
-        report = "WORKBUDDY_AUTH_FILE 指向的文件不存在：%s" % override
-    else:
-        report = ("未找到 WorkBuddy 登录凭据。请先在本机登录 WorkBuddy 桌面端；"
-                  "或设置环境变量 WORKBUDDY_AUTH_FILE 指向 workbuddy-desktop.info。")
-    return AccountsError("NO_AUTH", report, looked_in=looked_in)
-
-
-def credential_plan(explicit=None, rotate=True):
-    """决定这一轮要跑哪些凭据。返回 ([(label, path, entry)], warnings)。
-
-    rotate=True（auto / silent / growth / 轮询）：清单里有账号就按轮转顺序全部跑；
-    没有账号清单时退回"客户端当前登录"这一份，行为与加入多账号之前完全一致。
-    rotate=False（status / claim / all / doctor）：只跑一个——显式指定的账号，否则
-    清单里的当前账号，最后才退回客户端当前登录。
-
-    explicit 取 "current"/"client" 表示忽略清单、只用客户端当前登录。
-    """
-    warnings = []
-    if explicit is not None:
-        if not isinstance(explicit, str) or not explicit.strip():
-            raise AccountsError("ERROR", "--account 的账号名不能为空")
-        if explicit.strip().lower() in ("current", "client"):
-            path, _ = find_auth_file()
-            if not path:
-                raise _missing_auth_error()
-            return [(None, path, None)], warnings
-        entry = find_account(explicit)
-        return [(entry["name"], credential_path(entry), entry)], warnings
-
-    try:
-        registry = load_registry()
-    except AccountsError as e:
-        # 清单坏了不能把当天的签到一起拖死：退回当前登录账号，并把问题写进汇报。
-        path, looked_in = find_auth_file()
-        if not path:
-            raise AccountsError("NO_AUTH", "%s；同时未找到客户端登录凭据" % e.report,
-                                looked_in=looked_in) from None
-        warnings.append("%s；本次只跑客户端当前登录账号" % e.report)
-        return [(None, path, None)], warnings
-
-    if not registry["accounts"]:
-        path, _ = find_auth_file()
-        if not path:
-            raise _missing_auth_error()
-        return [(None, path, None)], warnings
-
-    entries = registry["accounts"]
-    if not rotate:
-        active = registry.get("active")
-        entries = [a for a in entries if a["name"] == active][:1] or entries[:1]
-
-    # 按 uid 分组，但先给每个身份挑一份可用快照，再去重：否则「过期/丢失/损坏的同 uid
-    # 快照」排在前面时，后面那份有效快照会被当成重复身份跳过，整轮只剩一个错误。
-    groups = {}
-    for entry in entries:
-        # 缺失 UID 的旧记录按名称独立分组，键的类型避免与真实 UID 字符串碰撞。
-        key = ("uid", entry["uid"]) if entry["uid"] else ("name", entry["name"])
-        groups.setdefault(key, []).append(entry)
-
-    # 轮转顺序按「登录身份」排，不按别名排：同 uid 的旧别名可能永远没有运行时间，
-    # 不能让它把整个身份一直按在第一位，否则短预算下其它身份会被一直饿死。
-    ordered_groups = list(groups.values())
-    if rotate:
-        active = registry.get("active")
-        # 相同时间的并列用清单顺序兜底，而不是字母序：否则同一秒里跑完的身份会被
-        # 名字顺序重新排一遍，短预算下仍可能让某个身份一直排后面。
-        ordered_groups = sorted(ordered_groups, key=lambda group: _identity_sort_key(group, active))
-
-    contexts = []
-    for group in ordered_groups:
-        chosen = None
-        fallback = None
-        # 组间并列保留原始清单顺序，组内仍按原有快照优先级选凭据。
-        for entry in order_accounts({"accounts": group, "active": registry.get("active")}):
-            path, usable = _snapshot_state(entry)
-            if fallback is None:
-                fallback = (entry, path)
-            if usable:
-                chosen = (entry, path)
-                break
-        entry, path = chosen or fallback
-        if len(group) > 1:
-            skipped = "、".join("「%s」" % a["name"] for a in group if a["name"] != entry["name"])
-            warnings.append("账号「%s」与%s是同一个登录身份，本次只跑「%s」"
-                            % (entry["name"], skipped, entry["name"]))
-        contexts.append((entry["name"], path if path and os.path.exists(path) else None, entry))
-    return contexts, warnings
-
-
-def _record_account_run(name, out, code, expected):
-    """把本次结果记回清单，供下一次轮转排序与 accounts 展示；失败不影响主流程。"""
-    if not name or expected is None:
-        return
-    # 用短超时：定时任务不该为了记一行状态而卡住整轮预算。
-    try:
-        with _registry_lock(timeout=2.0):
-            registry = load_registry()
-            for entry in registry["accounts"]:
-                if entry["name"] == name:
-                    # 同名重绑（包括同 UID 在同一秒重绑）不能继承旧请求的结果。
-                    if any(entry.get(field) != expected.get(field)
-                           for field in ("uid", "credential", "bound_at")):
-                        return
-                    entry["last_run_at"] = datetime.now().astimezone().isoformat(
-                        timespec="seconds")
-                    entry["last_result"] = str(out.get("result") or "UNKNOWN")[:64]
-                    entry["last_code"] = as_int(code, 0)
-                    break
-            else:
-                return
-            save_registry(registry)
-    except Exception:
-        # 记状态是尽力而为：锁超时、磁盘满、清单损坏都不能拖垮本轮签到。
-        return
 
 
 def build_headers(session):
@@ -1870,23 +542,6 @@ def _client_token(prefix="u"):
     return "%s-%s" % (prefix, uuid.uuid4())
 
 
-# 连登兑换各档奖励的官方文案（2026-09 活动版本）。兑换成功的汇报优先用
-# 服务端返回的实际明细，挖不到字段时才回落到这里——活动改版时以响应为准。
-_REDEEM_REWARDS = {
-    "7d":  "+2 能量 +1 补登卡 +1 次抽奖",
-    "14d": "+50 积分 +3 能量 +1 补登卡 +1 次抽奖",
-    "28d": "+150 积分 +5 能量 +1 补登卡 +1 次抽奖",
-}
-
-# 连登兑换三档：(档位标识, /redeem/summary 的状态字段前缀, 展示名, 天数)
-# tier 的口径是档位标识字符串，天数只用于兜底重试时退回旧写法。
-_REDEEM_TIERS = (
-    ("7d",  "starter",   "入门", 7),
-    ("14d", "advanced",  "进阶", 14),
-    ("28d", "legendary", "巅峰", 28),
-)
-
-
 def _redeem_reward_desc(body, tier):
     """兑换成功的奖励描述：优先拼服务端实发的 *_granted，挖不到才回落官方文案。
 
@@ -1928,51 +583,8 @@ def _redact(text):
     return text
 
 
-def _serverchan_notify(report):
-    key = (os.environ.get("WORKBUDDY_SERVERCHAN_SENDKEY") or "").strip()
-    if key:
-        _sensitive_values.add(key)
-    if not key or not isinstance(report, str) or not report.strip():
-        return None
-    try:
-        if len(key) > 512 or re.search(r"[\s\x00-\x1f\x7f]", key):
-            return "Server酱 SendKey 格式无效，请检查配置"
-        encoded_key = urllib.parse.quote(key, safe="")
-        if key.startswith("sctp"):
-            match = re.fullmatch(r"sctp([0-9]{1,63})t.+", key)
-            if not match:
-                return "Server酱 SendKey 格式无效，请检查配置"
-            url = "https://%s.push.ft07.com/send/%s.send" % (match.group(1), encoded_key)
-        elif key.startswith("SCT") and len(key) > 3:
-            url = "https://sctapi.ftqq.com/%s.send" % encoded_key
-        else:
-            return "Server酱 SendKey 格式无效，请检查配置"
-        request = urllib.request.Request(
-            url, method="POST",
-            data=_dumps({"title": "WorkBuddy 每日签到", "desp": _redact(report)}).encode("utf-8"),
-            headers={"Content-Type": "application/json;charset=utf-8"},
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            body = json.loads(response.read(8192).decode("utf-8"))
-            code = body.get("code") if isinstance(body, dict) else None
-            if 200 <= response.status < 300 and type(code) is int and code == 0:
-                return None
-    except Exception:
-        pass  # 第三方错误可能带 SendKey，只返回固定提示。
-    return "Server酱推送失败，请检查网络、额度及 SendKey 配置"
-
-
 def emit(out, action):
-    """silent 类模式写日志文件，其余模式打印到 stdout；本函数保证不抛异常。
-
-    判定用前缀而不是等号：silent-poll / silent-growth 同样是无窗口跑的，pythonw 下
-    sys.stdout 是 None，print 会静默成功（不抛异常），于是"打到 stdout"等于扔进黑洞——
-    NO_AUTH、NO_SESSION 这类最需要人处理的结果会一条不剩地消失。
-
-    ERROR 两条通道都走：计划任务里若把命令名写错（silent 拼成 slient 之类），
-    action 不带 silent 前缀，走 stdout 就等于扔进黑洞，无窗口运行下这次失败再没有
-    任何痕迹——正是本脚本想杜绝的"当天日志整条丢失"。
-    """
+    """silent 类模式写日志，其余打印 stdout；ERROR 两条通道都走。"""
     if isinstance(out, dict):
         out = dict(out)
         out.setdefault("needs_attention", out.get("result") in (
@@ -1980,18 +592,10 @@ def emit(out, action):
             "AUTH_ERROR", "AUTH_REJECTED", "FORBIDDEN"))
         if out["needs_attention"]:
             out["update_hint"] = (
-                "如果 WorkBuddy 更新后开始报错，或按报错提示处理后仍失败，"
-                "请先将 workbuddy-auto-signin 更新到最新版再试。"
-                "项目仓库 https://github.com/88lin/workbuddy-auto-signin\n"
-                "如果已是最新版且问题仍可复现，请提交 Issue，附上 WorkBuddy 版本、脚本版本或提交号，"
-                "以及脱敏后的报错日志。问题反馈 https://github.com/88lin/workbuddy-auto-signin/issues"
-            )
+                "如果 WorkBuddy 更新后开始报错，请先更新签到脚本再试。"
+                "项目仓库 https://github.com/88lin/workbuddy-auto-signin")
     if _config_warning and isinstance(out, dict):
         out = dict(out, config_warning=_config_warning)
-    if isinstance(out, dict) and action in ("auto", "silent"):
-        warning = _serverchan_notify(out.get("report"))
-        if warning:
-            out["notification_warning"] = warning
     payload = _redact(_dumps(out))
     is_error = isinstance(out, dict) and out.get("result") == "ERROR"
     if not str(action).startswith("silent"):
@@ -2000,11 +604,9 @@ def emit(out, action):
             if not is_error:
                 return
         except Exception:
-            pass  # stdout 不可用（编码/管道问题）时退到日志，至少不把结果丢掉
-
+            pass
     line = "[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), payload)
     default_log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signin.log")
-    # 自定义路径不可写时回退到脚本同目录，避免无窗口运行下结果彻底丢失
     for path in (os.environ.get("WORKBUDDY_SIGNIN_LOG") or default_log, default_log):
         try:
             with open(path, "a", encoding="utf-8") as lf:
@@ -2971,159 +1573,57 @@ def run_daily(headers, endpoint):
     return code, out, quiet
 
 
-KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
-                 "status", "claim", "all", "doctor",
-                 "accounts", "bind", "use", "unbind", "help")
-# 账号管理命令：只操作账号清单，不联网。
-ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
-# 轮转命令：绑定多个账号时，一个账号跑完自动切下一个。
-ROTATION_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth")
-# 涉及签到或成长中心写操作的命令共享运行锁。status 和 doctor 可直接执行。
-RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all")
-
-
 def _help_output():
     return {"result": "HELP", "usage": [
-        "signin.py [auto|silent|growth|silent-poll|silent-growth|doctor|status|claim|all] "
-        "[--account <账号名|current>]",
-        "signin.py bind <账号名> [--from <凭据文件>] [--force]",
-        "signin.py accounts",
-        "signin.py use <账号名>",
-        "signin.py unbind <账号名>",
-    ], "report": "绑定多个账号后，auto/silent/growth/轮询会依次跑完全部账号；"
-                 "每个账号的凭据在 bind 时快照，重新登录后执行 bind <名字> --force 更新"}
+        "signin.py [auto|silent|growth|silent-poll|silent-growth|status|claim|all|help]",
+    ], "report": "GitHub Actions 精简版：凭据通过 WORKBUDDY_AUTH_FILE 提供"}
 
 
 def _parse_argv(argv):
-    """把命令行拆成 (action, account, source, force)。
-
-    支持两种写法：`signin.py auto --account work` 与 `signin.py --account work auto`；
-    bind/use/unbind 的账号名也可以直接跟在命令后面。参数出错抛 ValueError，
-    由 main() 统一变成一条 ERROR 汇报（silent 模式同样落盘）。
-    """
-    args = list(argv)
-    account = source = None
-    force = False
     positional = []
-    index = 0
-    while index < len(args):
-        arg = args[index]
-        if arg in ("--account", "-a"):
-            index += 1
-            if index >= len(args):
-                raise ValueError("--account 需要一个账号名")
-            account = args[index]
-        elif arg.startswith("--account="):
-            account = arg.split("=", 1)[1]
-        elif arg in ("--from", "-f"):
-            index += 1
-            if index >= len(args):
-                raise ValueError("--from 需要一个凭据文件路径")
-            source = args[index]
-        elif arg.startswith("--from="):
-            source = arg.split("=", 1)[1]
-        elif arg == "--force":
-            force = True
-        elif arg in ("-h", "--help", "help"):
-            return "help", None, None, False
-        elif arg.startswith("-"):
+    for arg in argv:
+        if arg in ("-h", "--help", "help"):
+            return "help"
+        if arg.startswith("-"):
             raise ValueError("未知参数：%s" % arg)
-        else:
-            positional.append(arg)
-        index += 1
-
-    action = positional[0] if positional else "auto"
-    if account is not None and not account.strip():
-        raise ValueError("--account 需要一个非空账号名")
-    if source is not None and not source.strip():
-        raise ValueError("--from 需要一个非空凭据文件路径")
-    name = account
-    if action in ACCOUNT_ACTIONS:
-        if len(positional) > 1:
-            name = positional[1]
-        if len(positional) > 2:
-            raise ValueError("参数过多：%s" % " ".join(positional[2:]))
-    elif len(positional) > 1:
+        positional.append(arg)
+    if len(positional) > 1:
         raise ValueError("参数过多：%s" % " ".join(positional[1:]))
-    if force and action != "bind":
-        raise ValueError("--force 只用于 bind")
-    if source is not None and action != "bind":
-        raise ValueError("--from 只用于 bind")
-    return action, name, source, force
+    return positional[0] if positional else "auto"
 
 
 def main(argv=None):
-    """薄壳：只负责取命令 + 兜住一切异常，保证 silent 模式下结果必定落盘。"""
     args = list(sys.argv[1:] if argv is None else argv)
     try:
-        action, account, source, force = _parse_argv(args)
+        action = _parse_argv(args)
     except ValueError as e:
-        emit({"result": "ERROR", "report": "命令行参数无效：%s" % e, "needs_attention": True},
-             args[0] if args else "auto")
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "命令行参数无效：%s" % e}, args[0] if args else "auto")
         return 2
     try:
-        return _run(action, account, source, force)
+        return _run(action)
     except AuthError as e:
         emit(e.output(), action)
         return 1
-    except AccountsError as e:
-        emit(e.output(), action)
-        return 2 if e.result == "NO_AUTH" else 1
     except Exception as e:
-        # 无窗口运行下任何未捕获异常都会让当天的失败无痕消失，这里是最后一道防线
-        emit({"result": "ERROR", "report": "脚本运行异常（%s）" % type(e).__name__,
-              "needs_attention": True}, action)
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "脚本运行异常（%s: %s）" % (type(e).__name__, e)}, action)
         return 2
 
 
-def _run_account_command(action, name, source, force):
-    """accounts / bind / use / unbind：只操作账号清单，不联网。"""
-    try:
-        if action == "accounts":
-            out = dict(list_accounts(), result="ACCOUNTS")
-        elif action == "bind":
-            if not name:
-                raise AccountsError("ERROR", "用法：signin.py bind <账号名> "
-                                             "[--from <凭据文件>] [--force]")
-            out = dict(bind_account(name, source, force), result="BOUND")
-        elif action == "use":
-            if not name:
-                raise AccountsError("ERROR", "用法：signin.py use <账号名>")
-            out = dict(use_account(name), result="ACTIVE")
-        else:
-            if not name:
-                raise AccountsError("ERROR", "用法：signin.py unbind <账号名>")
-            out = dict(unbind_account(name), result="UNBOUND")
-    except AccountsError as e:
-        emit(e.output(), action)
-        return 2 if e.result == "NO_AUTH" else 1
-    emit(out, action)
-    return 1 if out.get("needs_attention") else 0
-
-
 def _dispatch(action, headers, endpoint):
-    """执行单账号动作，返回 (code, out, quiet, steps)。steps 只有调试命令会用到。"""
+    """单账号动作，返回 (code, out, quiet, steps)。"""
     if action in ("auto", "silent"):
         code, out, quiet = run_daily(headers, endpoint)
         return code, out, quiet, []
-
     if action in POLL_ACTIONS:
-        # 轮询 = 补签 + 成长中心，结果写日志文件（emit 按 silent 前缀判定落盘）。
-        # 早期版本这里只跑成长中心、刻意不碰签到接口，理由是"签到一天一次就够"；
-        # 但那样一来 00:05 那次一旦失败（关机/睡眠/刚开机网络没就绪），当天就再无
-        # 第二次机会。现在每次轮询都先查一次签到状态，未签才补——已签的代价只是
-        # 一个查询请求，换来的是一天七次机会。
         code, out, quiet = run_daily(headers, endpoint)
         out["trigger"] = "poll"
         return code, out, quiet, []
-
     if action == "growth":
         code, out = run_growth(headers, endpoint)
         out["needs_attention"] = code != 0
         return code, out, False, []
-
-    # 以下为交互式调试命令，输出原始返回。走 emit 而非 print，这样非法配置的
-    # config_warning 同样能带出来（这些命令不会是 silent，仍然打到 stdout）
     steps = []
     if action in ("status", "all"):
         scode, sbody = post(endpoint + "/v2/billing/meter/checkin-activity-status",
@@ -3137,7 +1637,6 @@ def _dispatch(action, headers, endpoint):
         steps.append(out)
         if not ok:
             return 1, out, False, steps
-
     if action in ("claim", "all"):
         ccode, cbody = post(endpoint + "/v2/billing/meter/daily-checkin", headers, retry=True)
         if ccode in (401, 403):
@@ -3153,182 +1652,43 @@ def _dispatch(action, headers, endpoint):
         out["needs_attention"] = code != 0
         steps.append(out)
         return code, out, False, steps
-
     return 0, {"result": "OK"}, False, steps
 
 
-def _run_one_account(action, auth_file, label=None, entry=None):
-    """跑单个账号的凭据；返回 (code, out, quiet, steps)，所有异常都转成可汇报结果。"""
-    if auth_file is None:
-        return 1, {"result": "MISSING", "needs_attention": True,
-                   "report": "该账号的凭据副本已丢失，请重新登录该账号后执行 bind --force"}, False, []
-
-    try:
-        session = load_session_retry(auth_file)
-    except json.JSONDecodeError as e:
-        # JSONDecodeError 是 ValueError 的子类，必须先于下面的分支捕获，否则会被误归类
-        return 2, {"result": "ERROR", "needs_attention": True,
-                   "report": "登录凭据文件不是合法 JSON（%s），请重新登录 WorkBuddy 桌面端" % e}, False, []
-    except ValueError as e:
-        # 文件编码损坏（UnicodeDecodeError 也是 ValueError 子类）等情形
-        return 2, {"result": "ERROR", "needs_attention": True,
-                   "report": "登录凭据文件内容损坏（%s: %s），请重新登录 WorkBuddy 桌面端"
-                             % (type(e).__name__, e)}, False, []
-    except Exception as e:
-        # 无读取权限等其它 IO 问题
-        return 2, {"result": "ERROR", "needs_attention": True,
-                   "report": "读取登录凭据失败（%s: %s），请重新登录 WorkBuddy 桌面端"
-                             % (type(e).__name__, e)}, False, []
-
-    try:
-        _validate_session(session)
-        if entry and entry.get("uid") and session["account"]["uid"] != entry["uid"]:
-            raise AuthError("UID_MISMATCH")
-        if action == "doctor":
-            return 0, run_doctor(session), False, []
-        # 过期预判只适用于绑定快照；客户端当前登录沿用原有服务端认证行为。
-        expired = _session_expired(session) if entry else None
-        if expired:
-            hint = ("signin.py bind %s --force" % label) if label else "bind --force"
-            return 1, {"result": "EXPIRED", "needs_attention": True,
-                       "report": "该账号的登录凭据已于 %s 过期，请重新登录该账号后执行 %s"
-                                 % (expired, hint)}, False, []
-        session = resolve_session(session)
-        headers = build_headers(session)
-    except AuthError as e:
-        return 1, e.output(), False, []
-
-    endpoint = session_endpoint(session)
-    # 只有具名账号（绑定过的）才带 uid 提示：没绑账号时输出与原来保持一致。
-    out_entry = {"uid_hint": _uid_hint(session["account"].get("uid"))} if label else {}
-    code, out, quiet, steps = _dispatch(action, headers, endpoint)
-    out = dict(out_entry, **out) if isinstance(out, dict) else out
-    return code, out, quiet, steps
-
-
-def _run_rotation(action, contexts, warnings):
-    """多账号串行：一个账号跑完再切下一个；单个账号失败不中断其余账号。
-
-    预算在同一份总预算里按"剩余时间 / 剩余账号数"切片（见 _budget_slice），
-    已启动的账号至少取得 ACCOUNT_MIN_SLICE；总剩余时间不够启动新账号时，
-    剩下的账号记 DEFERRED 留给下一轮——
-    绝不能让定时任务跑穿 ExecutionTimeLimit 被系统强杀，那样连日志都写不出来。
-    """
-    total = len(contexts)
-    results = []
-    overall = 0
-    quiet_all = True
-    credits = 0
-    total_state = _budget_snapshot()
-    for index, (label, path, entry) in enumerate(contexts):
-        remaining = _budget_left()
-        if remaining < ACCOUNT_MIN_SLICE:
-            for rest_label, _, _ in contexts[index:]:
-                results.append({"account": rest_label or "客户端当前登录", "result": "DEFERRED",
-                                "code": 0, "report": "时间预算不足，留到下一轮"})
-            quiet_all = False
-            break
-        _budget_slice(max(ACCOUNT_MIN_SLICE, remaining / (total - index)))
-        try:
-            code, out, quiet, _ = _run_one_account(action, path, label, entry)
-        except Exception as e:
-            # 一个账号的意外异常绝不能带走其余账号——"切到下一个账号"正是这个功能的意义。
-            code, quiet = 2, False
-            out = {"result": "ERROR", "needs_attention": True,
-                   "report": "该账号执行异常（%s: %s）" % (type(e).__name__, e)}
-        finally:
-            _budget_restore(total_state)
-        quiet_all = quiet_all and quiet
-        if code != 0:
-            overall = 1
-        credits += as_int(out.get("credits_gained"), 0)
-        row = {"account": label or "客户端当前登录", "result": out.get("result"),
-               "code": code, "report": out.get("report")}
-        row.update({key: out[key] for key in GROWTH_REPORT_FIELDS + ("step", "growth_step")
-                    if key in out})
-        if out.get("uid_hint"):
-            row["uid"] = out["uid_hint"]
-        results.append(row)
-        _record_account_run(label, out, code, entry)
-
-    out = {"result": "ALL", "total": total, "accounts": results, "credits_gained": credits,
-           "needs_attention": overall != 0,
-           "report": "共 %d 个账号 → %s" % (total, "；".join(
-               "[%s] %s" % (row["account"], row["report"]) for row in results))}
-    if warnings:
-        out["account_warnings"] = warnings
-    if action in POLL_ACTIONS:
-        # 空跑默认不落盘——一天要跑好几轮，全写进去只会把真正有价值的记录
-        # 淹没在一串"Buddy 旅行中"里。要看完整过程就设 WORKBUDDY_GROWTH_LOG_EMPTY=1。
-        out["trigger"] = "poll"
-        if (not quiet_all) or _env_flag("WORKBUDDY_GROWTH_LOG_EMPTY"):
-            emit(out, action)
-        return overall
-    emit(out, action)
-    return overall
-
-
-def _run(action, account=None, source=None, force=False):
-    name = account
-    # auto-all / silent-all 是显式写法，语义与绑定多账号后的 auto / silent 相同。
-    if action in ("auto-all", "silent-all"):
-        action = "silent" if action == "silent-all" else "auto"
+def _run(action):
     _start_budget(action)
     if action not in KNOWN_ACTIONS:
-        emit({"result": "ERROR",
-              "report": "未知命令：%s（可用：%s）" % (action, " / ".join(KNOWN_ACTIONS))},
-             action)
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "未知命令：%s（可用：%s）" % (action, " / ".join(KNOWN_ACTIONS))}, action)
         return 2
-
-    if action in ACCOUNT_ACTIONS:
-        return _run_account_command(action, name, source, force)
-
     if action == "help":
         emit(_help_output(), action)
         return 0
 
-    if action in RUN_LOCK_ACTIONS:
-        with _run_lock(RUN_LOCK_TIMEOUT) as acquired:
-            if not acquired:
-                return _skip_locked(action)
-            return _run_accounts(action, name)
-    return _run_accounts(action, name)
-
-
-def _skip_locked(action):
-    """等锁超时后结束本轮。轮询静默，签到任务记录 SKIPPED。"""
-    if action in POLL_ACTIONS:
-        return 0
-    emit({"result": "SKIPPED", "needs_attention": False,
-          "report": "另一个签到进程正在运行，本轮跳过"}, action)
-    return 0
-
-
-def _run_accounts(action, name):
+    auth_file, looked_in = find_auth_file()
+    if not auth_file:
+        emit({"result": "NO_AUTH", "needs_attention": True,
+              "report": "未找到 WorkBuddy 登录凭据；请设置 WORKBUDDY_AUTH_FILE 指向 workbuddy-desktop.info",
+              "looked_in": looked_in}, action)
+        return 2
     try:
-        contexts, warnings = credential_plan(name, rotate=action in ROTATION_ACTIONS)
-    except AccountsError as e:
+        session = load_session_retry(auth_file)
+        session = resolve_session(session)
+        headers = build_headers(session)
+    except json.JSONDecodeError as e:
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "登录凭据文件不是合法 JSON（%s）" % e}, action)
+        return 2
+    except AuthError as e:
         emit(e.output(), action)
-        return 2 if e.result == "NO_AUTH" else 1
-
-    if not contexts:
-        emit({"result": "NO_ACCOUNTS", "report": "账号清单里没有可执行的账号；"
-                                                "请先登录 WorkBuddy 桌面端后运行 signin.py bind <账号名>",
-              "needs_attention": True}, action)
         return 1
+    except Exception as e:
+        emit({"result": "ERROR", "needs_attention": True,
+              "report": "读取登录凭据失败（%s: %s）" % (type(e).__name__, e)}, action)
+        return 2
 
-    if len(contexts) > 1:
-        # 多账号：预算要按账号数放大（默认值），再在账号之间切片。
-        _start_budget(action, len(contexts))
-        return _run_rotation(action, contexts, warnings)
-
-    label, path, entry = contexts[0]
-    code, out, quiet, steps = _run_one_account(action, path, label, entry)
-    _record_account_run(label, out, code, entry)
-    if label:
-        out.setdefault("account", label)
-    if warnings:
-        out["account_warnings"] = warnings
+    endpoint = ((session.get("auth") or {}).get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    code, out, quiet, steps = _dispatch(action, headers, endpoint)
     for step in steps:
         emit(step, action)
     if not steps:
@@ -3338,6 +1698,7 @@ def _run_accounts(action, name):
         else:
             emit(out, action)
     return code
+
 
 if __name__ == "__main__":
     sys.exit(main())

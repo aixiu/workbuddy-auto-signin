@@ -2,10 +2,12 @@
 
 云端定时签到 + 成长中心全套奖励。电脑关机也照跑。
 
-- 签到脚本：[88lin/workbuddy-auto-signin](https://github.com/88lin/workbuddy-auto-signin) 最新版（2026-12-08）
+- 签到脚本：基于 [88lin/workbuddy-auto-signin](https://github.com/88lin/workbuddy-auto-signin) 最新版裁剪的云端精简版（80KB，原版 159KB）
 - 云端工作流：[zqw666/workbuddy-auto-signin](https://github.com/zqw666/workbuddy-auto-signin) 的 `daily-signin.yml`
 
-相比 zqw666 原版，脚本升级后新增：断登补签、轮询补签（一天多次机会）、429 并发回查、新活动/礼包/等级任务自动领取、网络退避重试、Server酱通知（可选）。
+相比 zqw666 原版，保留并新增：断登补签、轮询补签（一天多次机会）、429 并发回查、新活动/礼包/等级任务自动领取、网络退避重试。
+
+已裁掉云端用不到的部分：加密凭据解密（依赖本机客户端运行时）、脚本内多账号清单与文件锁（多账号由 workflow 拆 Secret 实现）、Server酱通知、本机安装脚本、`doctor` 命令。
 
 ## 前置条件
 
@@ -64,11 +66,12 @@ gh repo create wb-signin --private --source=. --push
 
 ## 更新签到脚本
 
-只同步 `signin.py`，不要覆盖 `.github/workflows/daily-signin.yml`：
+`signin.py` 是裁剪版，**不要直接用上游文件覆盖**，否则会带回云端用不到的代码。
+
+上游有新修复时，把需要的改动手动同步进来，然后跑测试：
 
 ```bash
-curl -L -o signin.py https://raw.githubusercontent.com/88lin/workbuddy-auto-signin/main/signin.py
-git add signin.py && git commit -m "chore: sync signin.py from upstream" && git push
+.venv/Scripts/python.exe -m unittest discover -s tests -v
 ```
 
 ## 排错
