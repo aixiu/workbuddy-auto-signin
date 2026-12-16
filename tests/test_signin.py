@@ -202,15 +202,11 @@ class TestActionsCompatibility(unittest.TestCase):
         """只在北京时间早 8 点后和晚 7-8 点签到，不要半夜那条。"""
         wf = (ROOT / ".github" / "workflows" / "daily-signin.yml").read_text(encoding="utf-8")
         crons = re.findall(r'cron:\s*"([^"]+)"', wf)
-        self.assertEqual(len(crons), 2, "应只有早/晚两条 cron")
-        minute, hour = zip(*(c.split()[:2] for c in crons))
-        # UTC 时间：00:18 -> 北京 08:18；11:42 -> 北京 19:42
-        self.assertIn("18", minute)
-        self.assertIn("42", minute)
-        self.assertIn("0", hour)
-        self.assertIn("11", hour)
-        self.assertNotIn("16", hour)  # 旧的北京 00:05 (UTC 16:05)
-        self.assertNotIn("5", hour)   # 旧的 UTC 05:25 (北京 13:25)
+        self.assertEqual(len(crons), 1, "应合并为一条 cron")
+        fields = crons[0].split()
+        self.assertEqual(fields[0], "18")       # 分钟共用 18
+        self.assertEqual(fields[1], "0,11")     # UTC 00 点 / 11 点 -> 北京 08:18 / 19:18
+        self.assertNotIn("16", fields[1])       # 旧的北京 00:05 (UTC 16:05)
 
     def test_workflow_actions_use_node24(self):
         """GitHub 已弃用 node20；两个 action 必须锁到 node24 版本，避免强制升级告警。"""
